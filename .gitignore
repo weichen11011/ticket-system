@@ -1,0 +1,18 @@
+# 編譯產物
+build/
+build-*/
+*.o
+*.d
+*.so
+*.a
+
+# 執行檔（Makefile 一律輸出到 build/，此處為保險）
+/server
+/client
+/stress_test
+
+# 執行期產生
+*.log
+*.pcap
+*.pcapng
+__pycache__/

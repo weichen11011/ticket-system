@@ -1,0 +1,95 @@
+# ticket-system — 高併發搶票系統
+#
+#   make        編譯函式庫、Server、Client（有原始碼的才編）
+#   make lib    只編譯 build/libnetutil.so
+#   make test   執行 tests/ 下的驗收測試
+#   make clean  清除編譯產物
+#
+# 產物一律放在 build/；執行檔以 rpath=$ORIGIN 找到同目錄的 libnetutil.so，
+# 不需要設定 LD_LIBRARY_PATH。
+
+CC      ?= gcc
+CFLAGS  ?= -O2 -g
+override CFLAGS += -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wshadow -Iinclude -MMD -MP
+override LDLIBS += -lpthread -lrt
+PYTHON  ?= python3
+
+BUILD   := build
+LIBNAME := $(BUILD)/libnetutil.so
+RPATH   := -Wl,-rpath,'$$ORIGIN'
+
+LIB_SRCS := lib/protocol.c lib/connbuf.c lib/security.c lib/netutil.c lib/logger.c
+LIB_OBJS := $(LIB_SRCS:%.c=$(BUILD)/%.o)
+
+# Server = server/ + service/（B、C）
+SERVER_SRCS := $(strip $(wildcard server/*.c) $(wildcard service/*.c))
+SERVER_OBJS := $(SERVER_SRCS:%.c=$(BUILD)/%.o)
+# Client（A）：client.c 為互動 CLI；stress_test.c + benchmark.c 為壓測器
+CLIENT_SRCS := $(wildcard client/client.c)
+STRESS_SRCS := $(strip $(wildcard client/stress_test.c) $(wildcard client/benchmark.c))
+
+BINS :=
+ifneq ($(SERVER_SRCS),)
+BINS += $(BUILD)/server
+endif
+ifneq ($(CLIENT_SRCS),)
+BINS += $(BUILD)/client
+endif
+ifneq ($(STRESS_SRCS),)
+BINS += $(BUILD)/stress_test
+endif
+
+# D 的測試程式
+TEST_BINS := $(BUILD)/test_protocol $(BUILD)/mock_server
+
+.PHONY: all lib test test-lib test-py clean
+
+all: lib $(BINS)
+
+lib: $(LIBNAME)
+
+# 函式庫以 -fPIC 編譯
+$(BUILD)/lib/%.o: lib/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -fPIC -fvisibility=default -c $< -o $@
+
+$(BUILD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(LIBNAME): $(LIB_OBJS)
+	$(CC) -shared -o $@ $^ $(LDLIBS)
+
+$(BUILD)/server: $(SERVER_OBJS) $(LIBNAME)
+	$(CC) -o $@ $(SERVER_OBJS) -L$(BUILD) -lnetutil $(RPATH) $(LDLIBS)
+
+$(BUILD)/client: $(CLIENT_SRCS:%.c=$(BUILD)/%.o) $(LIBNAME)
+	$(CC) -o $@ $(CLIENT_SRCS:%.c=$(BUILD)/%.o) -L$(BUILD) -lnetutil $(RPATH) $(LDLIBS)
+
+$(BUILD)/stress_test: $(STRESS_SRCS:%.c=$(BUILD)/%.o) $(LIBNAME)
+	$(CC) -o $@ $(STRESS_SRCS:%.c=$(BUILD)/%.o) -L$(BUILD) -lnetutil $(RPATH) $(LDLIBS) -lm
+
+$(BUILD)/test_protocol: $(BUILD)/tests/test_protocol.o $(LIBNAME)
+	$(CC) -o $@ $< -L$(BUILD) -lnetutil $(RPATH) $(LDLIBS)
+
+$(BUILD)/mock_server: $(BUILD)/tests/mock_server.o $(LIBNAME)
+	$(CC) -o $@ $< -L$(BUILD) -lnetutil $(RPATH) $(LDLIBS)
+
+test: test-lib test-py
+	@for t in tests/test_*.py; do \
+	    case $$t in tests/test_protocol.py) continue ;; esac; \
+	    echo "== $$t"; $(PYTHON) $$t || exit 1; \
+	done
+
+# C 單元測試：編解碼、CRC、半包、連續封包、送出緩衝、登入
+test-lib: $(BUILD)/test_protocol
+	$(BUILD)/test_protocol
+
+# Python 黑箱測試：以獨立實作的 CTP 打 mock_server（或 --port 指定的真 Server）
+test-py: $(BUILD)/mock_server
+	$(PYTHON) tests/test_protocol.py --mock $(BUILD)/mock_server
+
+clean:
+	rm -rf $(BUILD)
+
+-include $(shell find $(BUILD) -name '*.d' 2>/dev/null)
