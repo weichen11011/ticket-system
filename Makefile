@@ -5,7 +5,7 @@
 #   make test   執行 tests/ 下的驗收測試
 #   make clean  清除編譯產物
 #
-# 產物一律放在 build/；執行檔以 rpath=$ORIGIN 找到同目錄的 libnetutil.so，
+# 產物一律放在 build/（目的檔在 build/obj/）；執行檔以 rpath=$ORIGIN 找到同目錄的 libnetutil.so，
 # 不需要設定 LD_LIBRARY_PATH。
 
 CC      ?= gcc
@@ -15,15 +15,22 @@ override LDLIBS += -lpthread -lrt
 PYTHON  ?= python3
 
 BUILD   := build
+OBJ     := $(BUILD)/obj
 LIBNAME := $(BUILD)/libnetutil.so
 RPATH   := -Wl,-rpath,'$$ORIGIN'
 
 LIB_SRCS := lib/protocol.c lib/connbuf.c lib/security.c lib/netutil.c lib/logger.c
-LIB_OBJS := $(LIB_SRCS:%.c=$(BUILD)/%.o)
+LIB_OBJS := $(LIB_SRCS:%.c=$(OBJ)/%.o)
 
-# Server = server/ + service/（B、C）
-SERVER_SRCS := $(strip $(wildcard server/*.c) $(wildcard service/*.c))
-SERVER_OBJS := $(SERVER_SRCS:%.c=$(BUILD)/%.o)
+# Server = server/ + service/（B、C）。main() 在 server/，所以有 server/ 才連結；
+# 只有 service/ 時不編 server，避免 undefined reference to `main'
+SERVICE_SRCS := $(wildcard service/*.c)
+SERVER_MAIN  := $(wildcard server/*.c)
+SERVER_SRCS  := $(if $(SERVER_MAIN),$(strip $(SERVER_MAIN) $(SERVICE_SRCS)))
+SERVER_OBJS  := $(SERVER_SRCS:%.c=$(OBJ)/%.o)
+# C 的獨立測試：service/ + tests/demo.c，以 fork 驗證共享記憶體與鎖（不經 TCP）
+DEMO_SRCS := $(if $(and $(SERVICE_SRCS),$(wildcard tests/demo.c)),$(SERVICE_SRCS) tests/demo.c)
+DEMO_OBJS := $(DEMO_SRCS:%.c=$(OBJ)/%.o)
 # Client（A）：client.c 為互動 CLI；stress_test.c + benchmark.c 為壓測器
 CLIENT_SRCS := $(wildcard client/client.c)
 STRESS_SRCS := $(strip $(wildcard client/stress_test.c) $(wildcard client/benchmark.c))
@@ -42,18 +49,21 @@ endif
 # D 的測試程式
 TEST_BINS := $(BUILD)/test_protocol $(BUILD)/mock_server
 
-.PHONY: all lib test test-lib test-py clean
+# 有 demo 原始碼才把 C 的併發測試加進 make test
+TEST_RACE := $(if $(DEMO_SRCS),test-race)
+
+.PHONY: all lib test test-lib test-py test-race clean
 
 all: lib $(BINS)
 
 lib: $(LIBNAME)
 
 # 函式庫以 -fPIC 編譯
-$(BUILD)/lib/%.o: lib/%.c
+$(OBJ)/lib/%.o: lib/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -fPIC -fvisibility=default -c $< -o $@
 
-$(BUILD)/%.o: %.c
+$(OBJ)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -63,23 +73,31 @@ $(LIBNAME): $(LIB_OBJS)
 $(BUILD)/server: $(SERVER_OBJS) $(LIBNAME)
 	$(CC) -o $@ $(SERVER_OBJS) -L$(BUILD) -lnetutil $(RPATH) $(LDLIBS)
 
-$(BUILD)/client: $(CLIENT_SRCS:%.c=$(BUILD)/%.o) $(LIBNAME)
-	$(CC) -o $@ $(CLIENT_SRCS:%.c=$(BUILD)/%.o) -L$(BUILD) -lnetutil $(RPATH) $(LDLIBS)
+$(BUILD)/client: $(CLIENT_SRCS:%.c=$(OBJ)/%.o) $(LIBNAME)
+	$(CC) -o $@ $(CLIENT_SRCS:%.c=$(OBJ)/%.o) -L$(BUILD) -lnetutil $(RPATH) $(LDLIBS)
 
-$(BUILD)/stress_test: $(STRESS_SRCS:%.c=$(BUILD)/%.o) $(LIBNAME)
-	$(CC) -o $@ $(STRESS_SRCS:%.c=$(BUILD)/%.o) -L$(BUILD) -lnetutil $(RPATH) $(LDLIBS) -lm
+$(BUILD)/stress_test: $(STRESS_SRCS:%.c=$(OBJ)/%.o) $(LIBNAME)
+	$(CC) -o $@ $(STRESS_SRCS:%.c=$(OBJ)/%.o) -L$(BUILD) -lnetutil $(RPATH) $(LDLIBS) -lm
 
-$(BUILD)/test_protocol: $(BUILD)/tests/test_protocol.o $(LIBNAME)
+$(BUILD)/test_protocol: $(OBJ)/tests/test_protocol.o $(LIBNAME)
 	$(CC) -o $@ $< -L$(BUILD) -lnetutil $(RPATH) $(LDLIBS)
 
-$(BUILD)/mock_server: $(BUILD)/tests/mock_server.o $(LIBNAME)
+$(BUILD)/mock_server: $(OBJ)/tests/mock_server.o $(LIBNAME)
 	$(CC) -o $@ $< -L$(BUILD) -lnetutil $(RPATH) $(LDLIBS)
 
-test: test-lib test-py
+$(BUILD)/demo: $(DEMO_OBJS)
+	$(CC) -o $@ $^ $(LDLIBS)
+
+test: test-lib test-py $(TEST_RACE)
 	@for t in tests/test_*.py; do \
-	    case $$t in tests/test_protocol.py) continue ;; esac; \
+	    case $$t in tests/test_protocol.py|tests/test_race_condition.py) continue ;; esac; \
 	    echo "== $$t"; $(PYTHON) $$t || exit 1; \
 	done
+
+# C 的併發測試：腳本執行 ./demo 並讀 ./orders.log，所以在 build/ 裡跑，
+# 用的是 Makefile 編出的 build/demo，而不是 repo 根目錄的舊執行檔
+test-race: $(BUILD)/demo
+	cd $(BUILD) && $(PYTHON) ../tests/test_race_condition.py
 
 # C 單元測試：編解碼、CRC、半包、連續封包、送出緩衝、登入
 test-lib: $(BUILD)/test_protocol

@@ -10,6 +10,7 @@ build-*/
 /server
 /client
 /stress_test
+/demo
 
 # 執行期產生
 *.log
