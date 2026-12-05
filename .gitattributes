@@ -1,0 +1,18 @@
+# 文字檔一律以 LF 存入 repo、checkout 成 LF，不受各人 core.autocrlf 設定影響。
+# 專案在 WSL / Linux 編譯，CRLF 的 Makefile、shell、Python 腳本會出錯。
+* text=auto eol=lf
+
+# Windows 專用腳本維持 CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# 二進位檔不做轉換
+*.so     binary
+*.o      binary
+*.a      binary
+*.png    binary
+*.jpg    binary
+*.pdf    binary
+*.pcap   binary
+*.pcapng binary
