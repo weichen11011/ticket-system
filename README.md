@@ -37,6 +37,64 @@ make BUILD=build-asan CFLAGS='-O1 -g -fsanitize=address,undefined' LDLIBS='-fsan
 | C | 共享記憶體、Semaphore、票務規則、Message Queue 與 Order Writer | `service/` |
 | D | CTP 協定、CRC32、收發緩衝狀態機、Login 與 Session、Socket 封裝、日誌、Makefile | `lib/`、`include/` |
 
+## 票務與 IPC 模組（C）
+
+負責跨 Worker 的票務狀態共享、交易同步、庫存一致性及訂單落地，
+主要實作於 `service/`，並提供介面供 Server Worker 呼叫。
+
+| 模組 | 內容 | 主要使用者 |
+|---|---|---|
+| IPC | POSIX Shared Memory、Semaphore 與 Message Queue 的建立、管理及清理 | B、C |
+| Ticket | 票券庫存、帳號訂單狀態及票務規則 | B、C |
+| Transaction | QUERY / BOOK / CANCEL / ORDER 交易處理與一致性控制 | B |
+| Order Writer | 接收 Message Queue 中的訂單事件並寫入檔案 | C |
+
+### IPC 架構
+
+- **POSIX Shared Memory**：讓所有 Worker 共用票券庫存與訂單狀態。
+- **POSIX Semaphore**：保護票務交易的 Critical Section，避免 Race Condition。
+- **POSIX Message Queue**：傳遞訂單事件，由 Order Writer 負責非同步寫入檔案。
+- **Lock Timeout**：透過 `sem_timedwait()` 限制鎖等待時間，逾時回傳 `BUSY`。
+
+### 票務交易與一致性
+
+| 操作 | 說明 |
+|---|---|
+| QUERY | 查詢目前剩餘票數 |
+| BOOK | 檢查庫存與帳號訂單狀態，成功後扣除庫存 |
+| CANCEL | 驗證訂單所有權，取消成功後回補庫存 |
+| ORDER | 查詢帳號目前的訂單狀態 |
+
+票務交易透過 Semaphore 保護共享狀態，維持以下規則：
+
+- 剩餘票數不得小於 0。
+- 同一帳號最多只能持有一筆有效訂單。
+- 最後一張票只能由一個購票請求成功取得。
+- 使用者不得取消其他帳號的訂單。
+- 同一筆訂單不得重複取消或重複回補庫存。
+- 庫存檢查、訂單狀態更新及庫存扣除必須在同一個 Critical Section 內完成。
+
+### 訂單落地
+
+透過 POSIX Message Queue 將訂單事件交給 Order Writer，
+將票務交易與檔案 I/O 分離，降低檔案寫入對 Worker 處理請求的影響。
+
+Shared Memory 負責執行期間的即時票務狀態，
+Order Writer 負責記錄訂單事件。
+
+### 驗收項目
+
+- 100 個帳號同時購買 50 張票：預期 50 筆成功、50 筆售罄、剩餘 0 張。
+- 多個 Worker 同時操作共享庫存，不發生超賣。
+- 同一帳號重複購票，最多只有一筆有效訂單。
+- 多個帳號競爭最後一張票，只有一筆購票成功。
+- 取消訂單後正確回補庫存。
+- 重複取消訂單不會造成庫存重複增加。
+- 非訂單所有者不得取消訂單。
+- Semaphore 等待逾時時回傳 `BUSY`。
+- Message Queue 可傳遞訂單事件並由 Order Writer 寫入檔案。
+- 正常關機時清理相關 IPC 資源。
+
 ## libnetutil 模組（D）
 
 | 標頭 | 內容 | 主要使用者 |
