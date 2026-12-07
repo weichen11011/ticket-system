@@ -5,6 +5,12 @@
 #include "logger.h"
 /* C internal status is not the CTP wire status. */
 static ctp_status_t map_status(TicketStatus s){switch(s){case T_OK:return CTP_ST_OK;case T_SOLD_OUT:return CTP_ST_SOLD_OUT;case T_ALREADY_BOOKED:return CTP_ST_ALREADY_BOOKED;case T_NOT_OWNER:return CTP_ST_NOT_OWNER;case T_BUSY:case T_CAPACITY:return CTP_ST_BUSY;case T_NOT_FOUND:case T_BAD_EVENT:return CTP_ST_NOT_FOUND;default:return CTP_ST_INTERNAL;}}
+/* C API returns no atomic remaining snapshot after a committed transaction. */
+static void encode_committed(uint8_t *pl,uint32_t order,uint32_t event,const ctp_header_t *h){
+ unsigned remaining;
+ if(ticket_query(event,&remaining)!=T_OK){remaining=UINT32_MAX;log_warn(h->request_id,"%s committed; remaining unavailable",ctp_opcode_name(h->opcode));}
+ ctp_put_u32(pl,order);ctp_put_u32(pl+4,remaining);
+}
 int b_dispatch(BConn *c,const ctp_packet_t *p){
  const ctp_header_t *h=&p->hdr;connbuf_tx_t *tx=&c->cb.tx;uint8_t pl[16];size_t len=0;uint32_t v=0,id=0;unsigned remaining=0;
  ctp_status_t st=session_authorize(&c->session,h->opcode);TicketStatus ts;
@@ -24,14 +30,12 @@ int b_dispatch(BConn *c,const ctp_packet_t *p){
   case CTP_OP_QUERY:ts=ticket_query(v,&remaining);st=map_status(ts);if(ts==T_OK){ctp_put_u32(pl,v);ctp_put_u32(pl+4,remaining);ctp_put_u32(pl+8,STOCK);len=12;}break;
   case CTP_OP_BOOK:
    ts=ticket_book(c->session.user_id,v,&id);st=map_status(ts);
-   if(ts==T_OK){ctp_put_u32(pl,id);len=4;/* C API returns no atomic remaining snapshot. */
-    if(ticket_query(v,&remaining)!=T_OK){remaining=UINT32_MAX;log_warn(h->request_id,"BOOK committed; remaining unavailable");}
-    ctp_put_u32(pl+4,remaining);len=8;}
+   if(ts==T_OK){encode_committed(pl,id,v,h);len=8;}
    else if(ts==T_SOLD_OUT){ctp_put_u32(pl,0);len=4;}
    break;
   case CTP_OP_CANCEL:
    ts=ticket_cancel(c->session.user_id,v);st=map_status(ts);
-   if(ts==T_OK){ctp_put_u32(pl,v);len=4;if(ticket_query(1,&remaining)!=T_OK){remaining=UINT32_MAX;log_warn(h->request_id,"CANCEL committed; remaining unavailable");}ctp_put_u32(pl+4,remaining);len=8;}break;
+   if(ts==T_OK){encode_committed(pl,v,1,h);len=8;}break;
   case CTP_OP_ORDER:
    ts=ticket_order(c->session.user_id,v,&id);st=map_status(ts);
    if(ts==T_NOT_FOUND){st=CTP_ST_OK;ctp_put_u32(pl,0);len=4;}
