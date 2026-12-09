@@ -10,7 +10,7 @@ static long number(const char *s,long lo,long hi){char *e;errno=0;long v=strtol(
 int main(int argc,char **argv){
  BConfig cfg={.ip="127.0.0.1",.orders="orders.log",.port=9000,.workers=8,.partial_ms=3000,.idle_ms=15000,.write_ms=5000};
  int opt;long v;log_level_t level=LV_INFO;
- while((opt=getopt(argc,argv,"p:w:t:i:s:b:a:o:vh"))!=-1){
+ while((opt=getopt(argc,argv,"p:w:t:i:s:b:a:o:m:vh"))!=-1){
   switch(opt){
   case 'p':v=number(optarg,1,65535);if(v<0)goto usage;cfg.port=(uint16_t)v;break;
   case 'w':v=number(optarg,1,B_MAX_WORKERS);if(v<0)goto usage;cfg.workers=(int)v;break;
@@ -18,6 +18,7 @@ int main(int argc,char **argv){
   case 'i':v=number(optarg,1,3600000);if(v<0)goto usage;cfg.idle_ms=(uint64_t)v;break;
   case 's':v=number(optarg,1,3600000);if(v<0)goto usage;cfg.write_ms=(uint64_t)v;break;
   case 'b':cfg.ip=optarg;break;case 'a':cfg.accounts=optarg;break;case 'o':cfg.orders=optarg;break;
+  case 'm':cfg.admin_dir=optarg;break;
   case 'v':level=LV_DEBUG;break;default:goto usage;
   }
  }
@@ -28,5 +29,5 @@ int main(int argc,char **argv){
  int fd=nu_listen_tcp(cfg.ip,cfg.port,2048,1);
  if(fd<0){perror("listen");return 1;}
  int rc=b_master(fd,&cfg);log_close();return rc;
-usage:fprintf(stderr,"usage: %s [-p port] [-w workers] [-t partial_ms] [-i idle_ms] [-s write_ms] [-b ip] [-a accounts] [-o orders.log] [-v]\n",argv[0]);return opt=='h'?0:2;
+usage:fprintf(stderr,"usage: %s [-p port] [-w workers] [-t partial_ms] [-i idle_ms] [-s write_ms] [-b ip] [-a accounts] [-o orders.log] [-m admin_dir] [-v]\n",argv[0]);return opt=='h'?0:2;
 }

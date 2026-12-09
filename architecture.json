@@ -1,0 +1,304 @@
+{
+  "$schema": "https://architecture-studio.local/architecture.schema.json",
+  "version": 1,
+  "name": "ticket-system｜B Server 與管理 CLI",
+  "description": "本機 integration/server-b-c，包含已整合的 C 票務與 B 管理快照。",
+  "modules": [
+    {
+      "id": "lib.protocol",
+      "name": "D · CTP Protocol",
+      "description": "CTP 封包格式、編解碼、CRC32、操作碼與狀態碼。",
+      "files": [
+        "lib/protocol.c",
+        "include/protocol.h"
+      ],
+      "dependsOn": [],
+      "status": "completed",
+      "statusMode": "auto"
+    },
+    {
+      "id": "lib.logger",
+      "name": "D · Logger",
+      "description": "結構化日誌輸出，使用 CTP 名稱與 request ID。",
+      "files": [
+        "lib/logger.c",
+        "include/logger.h"
+      ],
+      "dependsOn": [
+        "lib.protocol"
+      ],
+      "status": "completed",
+      "statusMode": "auto"
+    },
+    {
+      "id": "lib.netutil",
+      "name": "D · Network Utilities",
+      "description": "Socket、連線逾時、完整收發與單調時鐘工具。",
+      "files": [
+        "lib/netutil.c",
+        "include/netutil.h"
+      ],
+      "dependsOn": [
+        "lib.protocol"
+      ],
+      "status": "completed",
+      "statusMode": "auto"
+    },
+    {
+      "id": "lib.connbuf",
+      "name": "D · Connection Buffer",
+      "description": "非阻塞收送緩衝與半包狀態機。",
+      "files": [
+        "lib/connbuf.c",
+        "include/connbuf.h"
+      ],
+      "dependsOn": [
+        "lib.protocol",
+        "lib.netutil"
+      ],
+      "status": "completed",
+      "statusMode": "auto"
+    },
+    {
+      "id": "lib.security",
+      "name": "D · Login and Session",
+      "description": "帳密驗證、登入流程、Session 與授權檢查。",
+      "files": [
+        "lib/security.c",
+        "include/security.h"
+      ],
+      "dependsOn": [
+        "lib.protocol",
+        "lib.logger",
+        "lib.netutil"
+      ],
+      "status": "completed",
+      "statusMode": "auto"
+    },
+    {
+      "id": "service.ipc",
+      "name": "C · IPC",
+      "description": "建立並清理共享記憶體、Semaphore 和 Message Queue。",
+      "files": [
+        "service/ipc.c",
+        "include/ipc.h"
+      ],
+      "dependsOn": [],
+      "status": "completed",
+      "statusMode": "auto"
+    },
+    {
+      "id": "service.transaction",
+      "name": "C · Transaction Lock",
+      "description": "以 Semaphore 保護 C 票務交易。",
+      "files": [
+        "service/transaction.c",
+        "include/ipc.h"
+      ],
+      "dependsOn": [
+        "service.ipc"
+      ],
+      "status": "completed",
+      "statusMode": "auto"
+    },
+    {
+      "id": "service.order-writer",
+      "name": "C · Order Writer",
+      "description": "讀取事件並將 BOOK／CANCEL 寫到 orders.log。",
+      "files": [
+        "service/order_writer.c",
+        "include/ipc.h"
+      ],
+      "dependsOn": [
+        "service.ipc",
+        "service.transaction"
+      ],
+      "status": "completed",
+      "statusMode": "auto"
+    },
+    {
+      "id": "service.ticket",
+      "name": "C · Ticket Service",
+      "description": "購票、取消、庫存與訂單清單，交易內取得庫存快照。",
+      "files": [
+        "service/ticket.c",
+        "include/ticket.h",
+        "include/ipc.h"
+      ],
+      "dependsOn": [
+        "service.ipc",
+        "service.transaction",
+        "service.order-writer"
+      ],
+      "status": "completed",
+      "statusMode": "auto"
+    },
+    {
+      "id": "admin.cli",
+      "name": "B · ticket-admin CLI",
+      "description": "讀取私有快照，顯示 status、clients、orders。",
+      "files": [
+        "tools/ticket-admin.py"
+      ],
+      "dependsOn": [
+        "server.admin"
+      ],
+      "status": "completed",
+      "statusMode": "auto"
+    },
+    {
+      "id": "server.admin",
+      "name": "B · Admin Snapshots",
+      "description": "產生庫存、近期訂單和各 worker 的 session 快照。",
+      "files": [
+        "server/admin.c",
+        "include/server_b.h"
+      ],
+      "dependsOn": [
+        "service.ipc",
+        "service.transaction",
+        "lib.security"
+      ],
+      "status": "completed",
+      "statusMode": "auto"
+    },
+    {
+      "id": "server.timer",
+      "name": "B · Timeout Rules",
+      "description": "連線 partial、idle 與 write timeout 判定。",
+      "files": [
+        "server/timer.c",
+        "include/server_b.h"
+      ],
+      "dependsOn": [
+        "lib.connbuf",
+        "lib.security"
+      ],
+      "status": "completed",
+      "statusMode": "auto"
+    },
+    {
+      "id": "server.dispatch",
+      "name": "B · Request Dispatch",
+      "description": "整合新版 C 票務 API，依 CTP 格式回傳訂單與庫存。",
+      "files": [
+        "server/dispatch.c",
+        "include/server_b.h"
+      ],
+      "dependsOn": [
+        "lib.connbuf",
+        "lib.security",
+        "lib.protocol",
+        "lib.logger",
+        "service.ticket"
+      ],
+      "status": "completed",
+      "statusMode": "auto"
+    },
+    {
+      "id": "server.worker",
+      "name": "B · epoll Worker",
+      "description": "非阻塞連線、epoll 事件迴圈、收送緩衝與逾時掃描。",
+      "files": [
+        "server/worker.c",
+        "include/server_b.h"
+      ],
+      "dependsOn": [
+        "server.dispatch",
+        "server.timer",
+        "lib.connbuf",
+        "lib.security",
+        "lib.netutil",
+        "lib.logger",
+        "server.admin"
+      ],
+      "status": "completed",
+      "statusMode": "auto"
+    },
+    {
+      "id": "server.process-manager",
+      "name": "B · Process Manager",
+      "description": "Master/Worker 管理、signal、重生、關機與 listener 控制。",
+      "files": [
+        "server/process_manager.c",
+        "include/server_b.h"
+      ],
+      "dependsOn": [
+        "server.worker",
+        "service.ipc",
+        "lib.netutil",
+        "lib.logger",
+        "server.admin",
+        "service.order-writer"
+      ],
+      "status": "completed",
+      "statusMode": "auto"
+    },
+    {
+      "id": "server.entry",
+      "name": "B · Server Entry",
+      "description": "解析啟動參數、建立 listener 並進入 Master。",
+      "files": [
+        "server/server.c",
+        "include/server_b.h"
+      ],
+      "dependsOn": [
+        "server.process-manager",
+        "lib.netutil",
+        "lib.logger",
+        "lib.security"
+      ],
+      "status": "completed",
+      "statusMode": "auto"
+    },
+    {
+      "id": "test.mock-server",
+      "name": "Test · Mock Server",
+      "description": "單行程 epoll 參考伺服器與協定測試端點。",
+      "files": [
+        "tests/mock_server.c"
+      ],
+      "dependsOn": [
+        "lib.protocol",
+        "lib.logger",
+        "lib.netutil",
+        "lib.connbuf",
+        "lib.security"
+      ],
+      "status": "completed",
+      "statusMode": "auto"
+    },
+    {
+      "id": "test.protocol",
+      "name": "Test · Protocol C Tests",
+      "description": "CTP、緩衝、網路與登入 Session 的 C 測試。",
+      "files": [
+        "tests/test_protocol.c"
+      ],
+      "dependsOn": [
+        "lib.protocol",
+        "lib.logger",
+        "lib.netutil",
+        "lib.connbuf",
+        "lib.security"
+      ],
+      "status": "completed",
+      "statusMode": "auto"
+    },
+    {
+      "id": "client.cli",
+      "name": "A · Client CLI（本機尚未存在）",
+      "description": "A 組員預定的用戶端 CLI、壓測、心跳與自動重連；目前分支沒有 client 原始碼。",
+      "files": [
+        "client/client.c"
+      ],
+      "dependsOn": [
+        "lib.protocol",
+        "lib.netutil",
+        "lib.security"
+      ],
+      "status": "planned",
+      "statusMode": "auto"
+    }
+  ]
+}

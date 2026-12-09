@@ -8,10 +8,14 @@
 #define B_MAX_WORKERS 64
 #define B_DRAIN_MS 3000u
 
-typedef struct { const char *ip; const char *accounts; const char *orders; uint16_t port; int workers; uint64_t partial_ms, idle_ms, write_ms; } BConfig;
+typedef struct { const char *ip; const char *accounts; const char *orders; const char *admin_dir; uint16_t port; int workers; uint64_t partial_ms, idle_ms, write_ms; } BConfig;
 typedef struct { int fd, closing; uint32_t registered_events; uint64_t last_ms, write_since; session_t session; connbuf_t cb; } BConn;
 const char *b_timeout(const BConn *c,const BConfig *cfg,uint64_t now);
-int b_worker(int listener,const BConfig *cfg,int index);
+int b_worker(int listener,const BConfig *cfg,int index,int admin_fd);
+int b_admin_open(const char *directory);
+void b_admin_close(int fd,const char *directory,int workers);
+void b_admin_server(int fd,const pid_t *workers,int count);
+void b_admin_worker(int fd,int index,const BConn *connections,uint64_t now);
 int b_master(int listener,const BConfig *cfg);
 int b_dispatch(BConn *c,const ctp_packet_t *p);
 #endif

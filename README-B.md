@@ -43,6 +43,31 @@ ldd build/server
 
 參數：`-p` port，`-w` worker 數（預設 8），`-t` 半包逾時 ms（3000），`-i` 閒置逾時 ms（15000），`-s` 寫入逾時 ms（5000），`-b` bind IP，`-a` 自訂帳號檔，`-o` 訂單 log 路徑，`-v` debug。
 
+## 本機唯讀管理指令
+
+在 WSL2 的 repo 根目錄編譯並啟動：
+
+```bash
+make build/server
+./build/server -p 9000 -m ~/.ticket-admin-9000
+```
+
+在另一個終端使用同一個目錄：
+
+```bash
+python3 tools/ticket-admin.py --directory ~/.ticket-admin-9000 status
+python3 tools/ticket-admin.py --directory ~/.ticket-admin-9000 clients
+python3 tools/ticket-admin.py --directory ~/.ticket-admin-9000 orders
+```
+
+`-m` 指定一個尚不存在的本機目錄，建議放在 WSL2 的 Linux 家目錄。Server 以執行帳號專用權限建立目錄，每秒更新快照，正常關機時清理。不同 server 實例請用不同目錄。若 server 被強制終止，舊快照會過期，重新啟動時可指定新目錄。
+
+- `status` 顯示目前庫存、有效訂單，以及各 worker 的連線數和已登入連線數。
+- `clients` 顯示 worker、帳號 ID、帳號名、登入狀態與閒置秒數。每列代表一條 TCP 連線。
+- `orders` 顯示此 server 本次執行中最新建立的 20 筆訂單，包含有效與已取消訂單。
+
+庫存和訂單來自同一份票務快照；worker 各自更新連線快照，時間可能略有差異。
+
 ## 3. 正式驗收：1,000 條同時在線連線（尚未執行的整合測試）
 在 repo 根目錄另開終端；勿與正在運作的 server 使用相同 port 或 log。測試自行啟動 server 與臨時 log。
 

@@ -43,20 +43,21 @@ static void accept_new(Worker *w){/* One bounded accept batch reduces worker mon
  if(w->count==B_MAX_CONN&&listener_set(w,0)<0){log_error(0,"listener disarm failed");w->draining=1;w->deadline=nu_now_ms();}
 }
 static void drain(Worker *w){if(w->draining)return;w->draining=1;w->deadline=nu_now_ms()+B_DRAIN_MS;(void)listener_set(w,0);for(unsigned i=0;i<B_MAX_CONN;i++)if(w->c[i].fd>=0){w->c[i].closing=1;(void)flush(w,i);}}
-int b_worker(int listener,const BConfig *cfg,int index){
+int b_worker(int listener,const BConfig *cfg,int index,int admin_fd){
  char role[32];snprintf(role,sizeof role,"worker-%d",index);log_set_role(role);
  Worker w={.ep=-1,.listener=listener,.sfd=-1};int rc=1;w.c=calloc(B_MAX_CONN,sizeof *w.c);if(!w.c)goto out;for(unsigned i=0;i<B_MAX_CONN;i++)w.c[i].fd=-1;
  sigset_t mask;sigemptyset(&mask);sigaddset(&mask,SIGINT);sigaddset(&mask,SIGTERM);if(sigprocmask(SIG_BLOCK,&mask,NULL)<0)goto out;
  w.sfd=signalfd(-1,&mask,SFD_NONBLOCK|SFD_CLOEXEC);w.ep=epoll_create1(EPOLL_CLOEXEC);if(w.sfd<0||w.ep<0)goto out;
  struct epoll_event se={.events=EPOLLIN,.data.u32=SIGNAL_FD};if(epoll_ctl(w.ep,EPOLL_CTL_ADD,w.sfd,&se)<0||listener_set(&w,1)<0)goto out;
  log_info(0,"worker ready");uint64_t last=nu_now_ms();struct epoll_event ev[EVENTS];
+ if(admin_fd>=0)b_admin_worker(admin_fd,index,w.c,last);
  while(!w.draining||w.count){
   int n=epoll_wait(w.ep,ev,EVENTS,250);if(n<0){if(errno==EINTR)continue;goto out;}
   /* Signals first, then existing clients, then accepts: no reuse of stale slot events in this batch. */
   for(int j=0;j<n;j++)if(ev[j].data.u32==SIGNAL_FD){struct signalfd_siginfo si;while(read(w.sfd,&si,sizeof si)==sizeof si){}drain(&w);}
   for(int j=0;j<n;j++){unsigned tag=ev[j].data.u32;if(tag<FIRST_CONN||tag>=FIRST_CONN+B_MAX_CONN)continue;unsigned i=tag-FIRST_CONN;BConn *c=&w.c[i];if(c->fd<0)continue;uint32_t e=ev[j].events;if(e&EPOLLERR){close_conn(&w,i,"socket error");continue;}if(!w.draining&&!c->closing&&(e&(EPOLLIN|EPOLLRDHUP|EPOLLHUP)))readable(&w,i);else if(c->fd>=0&&(e&EPOLLOUT))flush(&w,i);if(c->fd>=0&&(e&(EPOLLHUP|EPOLLRDHUP))&&c->closing&&!connbuf_tx_pending(&c->cb.tx))close_conn(&w,i,"peer closed");}
   for(int j=0;j<n;j++)if(ev[j].data.u32==LISTENER&&!w.draining&&w.registered)accept_new(&w);
-  uint64_t now=nu_now_ms();if(now-last>=1000){for(unsigned i=0;i<B_MAX_CONN;i++)if(w.c[i].fd>=0){const char *why=b_timeout(&w.c[i],cfg,now);if(why)close_conn(&w,i,why);}log_info(0,"active=%d",w.count);last=now;}
+  uint64_t now=nu_now_ms();if(now-last>=1000){for(unsigned i=0;i<B_MAX_CONN;i++)if(w.c[i].fd>=0){const char *why=b_timeout(&w.c[i],cfg,now);if(why)close_conn(&w,i,why);}log_info(0,"active=%d",w.count);if(admin_fd>=0)b_admin_worker(admin_fd,index,w.c,now);last=now;}
   if(w.draining&&now>=w.deadline)break;
  }
  rc=0;
