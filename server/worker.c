@@ -17,7 +17,7 @@
 typedef struct {int ep,listener,sfd,count,registered,draining;uint64_t deadline;BConn *c;} Worker;
 static int listener_set(Worker *w,int enable){if(enable==w->registered)return 0;struct epoll_event ev={.events=EPOLLIN|EPOLLEXCLUSIVE,.data.u32=LISTENER};if(epoll_ctl(w->ep,enable?EPOLL_CTL_ADD:EPOLL_CTL_DEL,w->listener,enable?&ev:NULL)<0)return -1;w->registered=enable;return 0;}
 static void close_conn(Worker *w,unsigned i,const char *why){BConn *c=&w->c[i];if(c->fd<0)return;log_debug(0,"close fd=%d %s",c->fd,why);epoll_ctl(w->ep,EPOLL_CTL_DEL,c->fd,NULL);close(c->fd);c->fd=-1;w->count--;if(!w->draining&&!w->registered&&listener_set(w,1)<0){log_error(0,"listener rearm failed");w->draining=1;w->deadline=nu_now_ms();}}
-static int update(Worker *w,unsigned i){BConn *c=&w->c[i];unsigned events=EPOLLRDHUP;if(!c->closing&&!w->draining)events|=EPOLLIN;if(connbuf_tx_pending(&c->cb.tx))events|=EPOLLOUT;struct epoll_event ev={.events=events,.data.u32=i+FIRST_CONN};return epoll_ctl(w->ep,EPOLL_CTL_MOD,c->fd,&ev);}
+static int update(Worker *w,unsigned i){BConn *c=&w->c[i];unsigned events=EPOLLRDHUP;if(!c->closing&&!w->draining)events|=EPOLLIN;if(connbuf_tx_pending(&c->cb.tx))events|=EPOLLOUT;if(events==c->registered_events)return 0;struct epoll_event ev={.events=events,.data.u32=i+FIRST_CONN};if(epoll_ctl(w->ep,EPOLL_CTL_MOD,c->fd,&ev)<0)return -1;c->registered_events=events;return 0;}
 static int flush(Worker *w,unsigned i){BConn *c=&w->c[i];size_t before=connbuf_tx_pending(&c->cb.tx);cb_tx_t r=connbuf_tx_flush(&c->cb.tx,c->fd);if(r==CB_TX_ERROR){close_conn(w,i,"send error");return -1;}if(r==CB_TX_DONE){c->write_since=0;if(c->closing||w->draining){close_conn(w,i,"drained");return -1;}}else if(!c->write_since||connbuf_tx_pending(&c->cb.tx)<before)c->write_since=nu_now_ms();if(update(w,i)<0){close_conn(w,i,"epoll MOD");return -1;}return 0;}
 static void readable(Worker *w,unsigned i){BConn *c=&w->c[i];/* Budget limits one continuously readable client. Level-triggered epoll wakes us again. */
  for(int round=0;round<8&&!c->closing;round++){
@@ -37,8 +37,8 @@ static void accept_new(Worker *w){/* One bounded accept batch reduces worker mon
  for(int n=0;n<16&&w->count<B_MAX_CONN;n++){
   int fd=accept4(w->listener,NULL,NULL,SOCK_NONBLOCK|SOCK_CLOEXEC);if(fd<0){if(errno==EINTR)continue;if(errno!=EAGAIN&&errno!=EWOULDBLOCK)log_warn(0,"accept error errno=%d",errno);break;}
   unsigned i=0;while(i<B_MAX_CONN&&w->c[i].fd>=0)i++;if(i==B_MAX_CONN){close(fd);break;}
-  BConn *c=&w->c[i];*c=(BConn){.fd=fd,.last_ms=nu_now_ms()};connbuf_init(&c->cb);session_init(&c->session);(void)nu_set_nodelay(fd);
-  struct epoll_event ev={.events=EPOLLIN|EPOLLRDHUP,.data.u32=i+FIRST_CONN};if(epoll_ctl(w->ep,EPOLL_CTL_ADD,fd,&ev)<0){close(fd);c->fd=-1;continue;}w->count++;log_debug(0,"accept fd=%d active=%d",fd,w->count);
+  BConn *c=&w->c[i];c->fd=fd;c->closing=0;c->registered_events=EPOLLIN|EPOLLRDHUP;c->last_ms=nu_now_ms();c->write_since=0;connbuf_init(&c->cb);session_init(&c->session);(void)nu_set_nodelay(fd);
+  struct epoll_event ev={.events=c->registered_events,.data.u32=i+FIRST_CONN};if(epoll_ctl(w->ep,EPOLL_CTL_ADD,fd,&ev)<0){close(fd);c->fd=-1;continue;}w->count++;log_debug(0,"accept fd=%d active=%d",fd,w->count);
  }
  if(w->count==B_MAX_CONN&&listener_set(w,0)<0){log_error(0,"listener disarm failed");w->draining=1;w->deadline=nu_now_ms();}
 }
@@ -54,7 +54,7 @@ int b_worker(int listener,const BConfig *cfg,int index){
   int n=epoll_wait(w.ep,ev,EVENTS,250);if(n<0){if(errno==EINTR)continue;goto out;}
   /* Signals first, then existing clients, then accepts: no reuse of stale slot events in this batch. */
   for(int j=0;j<n;j++)if(ev[j].data.u32==SIGNAL_FD){struct signalfd_siginfo si;while(read(w.sfd,&si,sizeof si)==sizeof si){}drain(&w);}
-  for(int j=0;j<n;j++){unsigned tag=ev[j].data.u32;if(tag<FIRST_CONN||tag>=FIRST_CONN+B_MAX_CONN)continue;unsigned i=tag-FIRST_CONN;BConn *c=&w.c[i];if(c->fd<0)continue;uint32_t e=ev[j].events;if(e&EPOLLERR){close_conn(&w,i,"socket error");continue;}if(!w.draining&&!c->closing&&(e&(EPOLLIN|EPOLLRDHUP|EPOLLHUP)))readable(&w,i);if(c->fd>=0&&(e&EPOLLOUT))flush(&w,i);if(c->fd>=0&&(e&(EPOLLHUP|EPOLLRDHUP))&&c->closing&&!connbuf_tx_pending(&c->cb.tx))close_conn(&w,i,"peer closed");}
+  for(int j=0;j<n;j++){unsigned tag=ev[j].data.u32;if(tag<FIRST_CONN||tag>=FIRST_CONN+B_MAX_CONN)continue;unsigned i=tag-FIRST_CONN;BConn *c=&w.c[i];if(c->fd<0)continue;uint32_t e=ev[j].events;if(e&EPOLLERR){close_conn(&w,i,"socket error");continue;}if(!w.draining&&!c->closing&&(e&(EPOLLIN|EPOLLRDHUP|EPOLLHUP)))readable(&w,i);else if(c->fd>=0&&(e&EPOLLOUT))flush(&w,i);if(c->fd>=0&&(e&(EPOLLHUP|EPOLLRDHUP))&&c->closing&&!connbuf_tx_pending(&c->cb.tx))close_conn(&w,i,"peer closed");}
   for(int j=0;j<n;j++)if(ev[j].data.u32==LISTENER&&!w.draining&&w.registered)accept_new(&w);
   uint64_t now=nu_now_ms();if(now-last>=1000){for(unsigned i=0;i<B_MAX_CONN;i++)if(w.c[i].fd>=0){const char *why=b_timeout(&w.c[i],cfg,now);if(why)close_conn(&w,i,why);}log_info(0,"active=%d",w.count);last=now;}
   if(w.draining&&now>=w.deadline)break;
