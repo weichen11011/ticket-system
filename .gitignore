@@ -7,8 +7,9 @@ build-*/
 *.a
 
 # 執行檔（Makefile 一律輸出到 build/，此處為保險）
-/server
-/client
+/server/server
+/client/client
+/client/stress_test
 /stress_test
 /demo
 
