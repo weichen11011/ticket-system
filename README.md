@@ -11,11 +11,14 @@
 
 WSL2 Ubuntu（WSL1 不支援 POSIX Message Queue）、gcc、make、python3。
 
+GTK 版 Client 另外需要 GTK 3（`sudo apt install libgtk-3-dev`）。沒有安裝時 `make` 照常成功，只略過 GUI。
+
 ## 編譯與測試
 
 ```bash
-make          # 編譯 build/libnetutil.so，以及已有原始碼的 server / client
+make          # 編譯 build/libnetutil.so、server、client、stress_test；偵測到 GTK 3 時也編 gui
 make lib      # 只編譯 libnetutil.so
+make gui      # 只編譯 GTK 版 Client；沒有 GTK 3 時報錯並提示安裝
 make test     # 執行全部驗收測試
 make clean
 ```
@@ -28,14 +31,81 @@ make clean
 make BUILD=build-asan CFLAGS='-O1 -g -fsanitize=address,undefined' LDLIBS='-fsanitize=address,undefined' test
 ```
 
+## 執行
+
+先啟動 Server，再另開終端用 Client 連上去。預設埠都是 9000，測試帳號是 `user0001`–`user2000`，密碼對應 `pass0001`–`pass2000`。
+
+```bash
+./build/server -p 9000 -w 8 -v          # 8 個 Worker；Ctrl+C 正常關機並清理 IPC
+./build/client -p 9000                  # 互動式 CLI，輸入 help 看指令
+./build/gui -p 9000                     # GTK 版 Client（需要 make gui）
+./build/stress_test -p 9000 -n 100      # 100 條連線同時搶票
+```
+
+Server 的完整參數、唯讀管理指令（`tools/ticket-admin.py`）和 1,000 連線驗收步驟見 [README-B.md](README-B.md)。
+
+整合驗收（自動啟動 Server、跑壓測與 Client 檢查，結束後關閉）：
+
+```bash
+python3 tests/test_concurrency.py --server build/server --clients 1000
+python3 tests/test_reliability.py --server build/server --clients 1000   # 需要 ulimit -n 4096
+```
+
 ## 分工
 
 | 成員 | 負責 | 目錄 |
 |---|---|---|
-| A | 用戶端 CLI、壓測器、延遲與吞吐量、心跳與自動重連 | `client/` |
-| B | Master / Worker、epoll 事件迴圈、逾時掃描、重生與關機 | `server/` |
+| A | 用戶端 CLI、GTK 版 Client、壓測器、延遲與吞吐量、心跳與自動重連 | `client/` |
+| B | Master / Worker、epoll 事件迴圈、逾時掃描、重生與關機（說明見 [README-B.md](README-B.md)） | `server/` |
 | C | 共享記憶體、Semaphore、票務規則、Message Queue 與 Order Writer | `service/` |
 | D | CTP 協定、CRC32、收發緩衝狀態機、Login 與 Session、Socket 封裝、日誌、Makefile | `lib/`、`include/` |
+
+## 用戶端與壓測（A）
+
+| 檔案 | 內容 |
+|---|---|
+| `client/client.c` | 互動式 CLI |
+| `client/gui.c` | GTK 3 桌面版 Client；所有 socket I/O 在網路執行緒上，視窗不會卡住 |
+| `client/stress_test.c` | pthread 壓測器，一條連線一個執行緒 |
+| `client/benchmark.c`、`benchmark.h` | 結果分類、p50 / p95 / p99 延遲（單調時鐘）、吞吐量、CSV 匯出 |
+| `tests/test_concurrency.py` | 壓測器與 CLI 的驗收測試，`make test` 會執行 |
+
+### CLI
+
+```bash
+./build/client [-h host] [-p port] [-u user -w pass] [-e event] [-t io_ms] [-H heartbeat_ms] [-r max_retry] [-v]
+```
+
+| 指令 | 說明 |
+|---|---|
+| `login <user> <password>`、`login <number>` | 登入；`login 1` 等於 `user0001` / `pass0001` |
+| `query` | 查詢剩餘票數 |
+| `book` | 購票 |
+| `order` | 列出自己的訂單 |
+| `cancel <order ID>` | 取消訂單 |
+| `logout`、`hb`、`reconnect` | 登出、立刻送一次心跳、手動重連 |
+| `sleep <seconds>`、`quit` | 等待（心跳照常，測試用）、離開 |
+
+GUI 用法相同：`./build/gui [-h host] [-p port] [-u user] [-w password]`。
+
+### 可靠性
+
+CLI 與 GUI 用同一套規則：
+
+- 閒置時每 5 秒送一次 HEARTBEAT。
+- 斷線後依 1、2、4 秒間隔重連，重新登入後**先查 ORDER**；BOOK 絕不自動重送，避免重複購票。
+- 重連期間的請求失敗只會關閉連線，由重連迴圈接手，不會遞迴重連。
+- 從管線或一次貼上多行指令時，每一行都會立刻執行。
+
+### 壓測器
+
+```bash
+./build/stress_test [-h host] [-p port] [-n N] [-u first_user] [-e event] [-m book|query] [-k K] [-o latency.csv] [-v]
+```
+
+- 所有執行緒先登入、在同步閘門等待，再同時送出 BOOK。任何一條登入失敗就中止這一輪，閘門不會卡住。
+- 每條執行緒 256 KB stack，並自動調高檔案描述元上限，可以開 1,000 條以上的連線。
+- `-m query` 只查詢不購票，用來量吞吐量；`-o` 把每個請求的延遲寫成 CSV。
 
 ## 票務與 IPC 模組（C）
 
