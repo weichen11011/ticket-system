@@ -5,9 +5,18 @@
  *   1. 在 B / C 完成前，讓 tests/test_protocol.py 以真實 TCP 驗證 libnetutil
  *   2. 給 B 參考 connbuf 在 epoll 事件迴圈中的接法
  *
- * 不是正式 Server：單一行程、票務只是一個整數，不做 IPC。
+ * 不是正式 Server：單一行程、不做 IPC。票務照 CTP v2 第一階段規則實作，
+ * 給 A 在 B、C 完成前開發 Client，也是 v2 規則的參考實作：
+ *   - 一個販售日（-d，預設 20261224）；34 班車，每站都停，相鄰兩站 30 分鐘
+ *   - 南下 101..133、北上 102..134，06:00 起每小時一班
+ *   - 每班 50 席（1..12 排 A–D、13 排 A–B），座位依區段遮罩分段販售
+ *   - 只有標準車廂、一次 1 張、每人每班車每天 1 筆有效訂單
+ *   - 錯誤依 docs/protocol.md「錯誤檢查順序」回應
  *
- *   ./build/mock_server [-p port] [-t partial_timeout_ms] [-i idle_timeout_ms]
+ * -L（legacy）：QUERY/BOOK/CANCEL/ORDER 改用 v1 的 4 bytes Body 與單一 50 張票，
+ * 給還沒改成 v2 的 Client 測試用（tests/test_concurrency.py）。A 改完 v2 後移除。
+ *
+ *   ./build/mock_server [-p port] [-d YYYYMMDD] [-t partial_ms] [-i idle_ms] [-L] [-v]
  */
 #include "connbuf.h"
 #include "logger.h"
@@ -39,11 +48,84 @@ typedef struct {
 
 static conn_t   g_conns[MAX_CONN];
 static int      g_ep;
+static int      g_partial_timeout_ms = 3000;
+static int      g_idle_timeout_ms = 15000;
+static int      g_legacy;
+
+/* ---- v1（-L）：單一活動 50 張票 ---- */
 static uint32_t g_remaining = 50;
 static uint32_t g_next_order = 1;
 static uint32_t g_order_of_user[SEC_DEFAULT_ACCOUNTS + 1];
-static int      g_partial_timeout_ms = 3000;
-static int      g_idle_timeout_ms = 15000;
+
+/* ---- v2 第一階段 ---- */
+#define TRAINS_PER_DIR 17          /* 06:00 到 22:00 每小時一班 */
+#define TRAIN_COUNT    (2 * TRAINS_PER_DIR)
+#define SEATS          50
+#define FIRST_DEPART   (6 * 60)
+#define LEG_MINUTES    30
+#define MAX_ORDERS     8192
+
+typedef struct {
+    uint32_t user_id, date, train_id;
+    uint8_t  from, to, state, seat;   /* seat = 座位索引 0..49 */
+} mock_order_t;
+
+static uint32_t     g_sale_date = 20261224;
+static uint8_t      g_seat_mask[TRAIN_COUNT][SEATS];   /* 每個座位已售出的區段 */
+static mock_order_t g_orders[MAX_ORDERS];              /* order_id = 索引 + 1 */
+static uint32_t     g_order_count;
+
+/* 101..133 → 0..16，102..134 → 17..33；不存在回傳 -1 */
+static int train_index(uint32_t id)
+{
+    if (id >= 101 && id <= 133 && (id & 1u))
+        return (int)(id - 101) / 2;
+    if (id >= 102 && id <= 134 && !(id & 1u))
+        return TRAINS_PER_DIR + (int)(id - 102) / 2;
+    return -1;
+}
+
+/* 車次在某站的時間（午夜起算分鐘，>= 1440 為隔天） */
+static uint16_t time_at(uint32_t id, uint8_t station)
+{
+    int ti = train_index(id);
+    int k = ti % TRAINS_PER_DIR;
+    int hops = ctp_train_southbound(id) ? station - CTP_STN_TAIPEI : CTP_STN_KAOHSIUNG - station;
+    return (uint16_t)(FIRST_DEPART + 60 * k + LEG_MINUTES * hops);
+}
+
+static uint32_t free_seats(int ti, uint8_t legs)
+{
+    uint32_t n = 0;
+    for (int s = 0; s < SEATS; s++)
+        n += !(g_seat_mask[ti][s] & legs);
+    return n;
+}
+
+/* 座位索引 → 1 車 1A、1B、1C、1D、2A……13A、13B */
+static ctp_seat_t seat_of(uint8_t idx)
+{
+    return (ctp_seat_t){ .car = 1, .row = (uint8_t)(idx / 4 + 1),
+                         .seat = (char)('A' + idx % 4), .cls = CTP_CLASS_STANDARD };
+}
+
+/* 共同規則的檢查順序 3–7（1、2 已由 decode 與 session_authorize 處理） */
+static ctp_status_t check_trip(uint32_t date, uint32_t train_id, uint8_t from, uint8_t to,
+                               uint8_t cls, uint8_t qty, int *ti)
+{
+    if (date != g_sale_date)
+        return CTP_ST_NOT_FOUND;
+    if (!ctp_leg_mask(from, to))
+        return CTP_ST_INVALID_ROUTE;
+    *ti = train_index(train_id);
+    if (*ti < 0)
+        return CTP_ST_NOT_FOUND;
+    if (!ctp_route_matches_train(train_id, from, to))
+        return CTP_ST_INVALID_ROUTE;
+    if (cls == CTP_CLASS_BUSINESS || qty > 1)
+        return CTP_ST_NOT_SUPPORTED;
+    return CTP_ST_OK;
+}
 
 static void conn_close(conn_t *c, const char *why)
 {
@@ -81,12 +163,217 @@ static int conn_flush(conn_t *c)
     return 0;
 }
 
-static void handle_request(conn_t *c, const ctp_packet_t *p)
+/* -L：v1 的 4 bytes Body、單一 50 張票 */
+static void handle_v1(conn_t *c, const ctp_packet_t *p)
 {
     const ctp_header_t *h = &p->hdr;
     connbuf_tx_t *tx = &c->cb.tx;
     uint8_t pl[16];
     uint32_t v;
+    ctp_status_t st;
+
+    if (h->opcode == CTP_OP_TRAINS ||
+        ctp_decode_u32_body(p->body, h->length, &v) < 0) {
+        connbuf_tx_error(tx, h->request_id, CTP_ST_BAD_REQUEST);
+        return;
+    }
+    uint32_t uid = c->sess.user_id;
+    switch (h->opcode) {
+    case CTP_OP_QUERY:
+        ctp_put_u32(pl, v);
+        ctp_put_u32(pl + 4, g_remaining);
+        ctp_put_u32(pl + 8, 50);
+        connbuf_tx_response(tx, h->request_id, CTP_ST_OK, pl, 12);
+        break;
+    case CTP_OP_BOOK:
+        if (uid <= SEC_DEFAULT_ACCOUNTS && g_order_of_user[uid]) {
+            st = CTP_ST_ALREADY_BOOKED;
+            connbuf_tx_response(tx, h->request_id, st, NULL, 0);
+        } else if (g_remaining == 0) {
+            st = CTP_ST_SOLD_OUT;
+            ctp_put_u32(pl, 0);
+            connbuf_tx_response(tx, h->request_id, st, pl, 4);
+        } else {
+            st = CTP_ST_OK;
+            g_remaining--;
+            uint32_t oid = g_next_order++;
+            if (uid <= SEC_DEFAULT_ACCOUNTS)
+                g_order_of_user[uid] = oid;
+            ctp_put_u32(pl, oid);
+            ctp_put_u32(pl + 4, g_remaining);
+            connbuf_tx_response(tx, h->request_id, st, pl, 8);
+        }
+        log_info(h->request_id, "BOOK %s -> %s", c->sess.username, ctp_status_name(st));
+        break;
+    case CTP_OP_ORDER: {
+        uint32_t oid = uid <= SEC_DEFAULT_ACCOUNTS ? g_order_of_user[uid] : 0;
+        ctp_put_u32(pl, oid ? 1 : 0);
+        ctp_put_u32(pl + 4, oid);
+        ctp_put_u32(pl + 8, v);
+        ctp_put_u32(pl + 12, CTP_ORDER_ACTIVE);
+        connbuf_tx_response(tx, h->request_id, CTP_ST_OK, pl, oid ? 16 : 4);
+        break;
+    }
+    default:   /* CANCEL：v1 mock 不實作取消 */
+        connbuf_tx_response(tx, h->request_id, CTP_ST_NOT_OWNER, NULL, 0);
+    }
+}
+
+/* v2 第一階段：TRAINS / QUERY / BOOK / CANCEL / ORDER */
+static void handle_v2(conn_t *c, const ctp_packet_t *p)
+{
+    const ctp_header_t *h = &p->hdr;
+    connbuf_tx_t *tx = &c->cb.tx;
+    uint32_t rid = h->request_id, uid = c->sess.user_id;
+    static uint8_t pl[CTP_MAX_BODY];
+    ctp_status_t st;
+    int n = 0, ti = -1;
+
+    switch (h->opcode) {
+    case CTP_OP_TRAINS: {
+        ctp_trains_req_t r;
+        if (ctp_decode_trains_req(p->body, h->length, &r) != CTP_ST_OK) {
+            connbuf_tx_error(tx, rid, CTP_ST_BAD_REQUEST);
+            return;
+        }
+        uint32_t date = r.date == CTP_DATE_DEFAULT ? g_sale_date : r.date;
+        uint8_t legs = ctp_leg_mask(r.from, r.to);
+        st = date != g_sale_date ? CTP_ST_NOT_FOUND : !legs ? CTP_ST_INVALID_ROUTE : CTP_ST_OK;
+        if (st == CTP_ST_OK) {
+            ctp_train_entry_t e[TRAINS_PER_DIR];
+            uint32_t first = r.from < r.to ? 101 : 102;
+            for (int k = 0; k < TRAINS_PER_DIR; k++) {
+                uint32_t id = first + 2u * (uint32_t)k;
+                e[k] = (ctp_train_entry_t){ id, time_at(id, r.from), time_at(id, r.to),
+                                            free_seats(train_index(id), legs), 0 };
+            }
+            ctp_trains_dates_t d = { date, g_sale_date, g_sale_date };
+            n = ctp_encode_trains_res(pl, sizeof(pl), &d, e, TRAINS_PER_DIR);
+        }
+        break;
+    }
+
+    case CTP_OP_QUERY: {
+        ctp_query_req_t r;
+        if (ctp_decode_query_req(p->body, h->length, &r) != CTP_ST_OK) {
+            connbuf_tx_error(tx, rid, CTP_ST_BAD_REQUEST);
+            return;
+        }
+        st = check_trip(r.date, r.train_id, r.from, r.to, r.cls, 1, &ti);
+        if (st == CTP_ST_OK)
+            n = ctp_encode_query_res(pl, sizeof(pl), r.train_id,
+                                     free_seats(ti, ctp_leg_mask(r.from, r.to)), SEATS);
+        break;
+    }
+
+    case CTP_OP_BOOK: {
+        ctp_book_req_t r;
+        if (ctp_decode_book_req(p->body, h->length, &r) != CTP_ST_OK) {
+            connbuf_tx_error(tx, rid, CTP_ST_BAD_REQUEST);
+            return;
+        }
+        st = check_trip(r.date, r.train_id, r.from, r.to, r.cls, r.qty, &ti);
+        if (st != CTP_ST_OK)
+            break;
+        for (uint32_t i = 0; i < g_order_count; i++) {
+            const mock_order_t *o = &g_orders[i];
+            if (o->user_id == uid && o->state == CTP_ORDER_ACTIVE &&
+                o->date == r.date && o->train_id == r.train_id) {
+                st = CTP_ST_ALREADY_BOOKED;
+                break;
+            }
+        }
+        if (st != CTP_ST_OK)
+            break;
+        uint8_t legs = ctp_leg_mask(r.from, r.to);
+        int seat = -1;
+        for (int s = 0; s < SEATS && seat < 0; s++)
+            if (!(g_seat_mask[ti][s] & legs))
+                seat = s;
+        if (seat < 0) {
+            st = CTP_ST_SOLD_OUT;
+            ctp_put_u32(pl, 0);
+            n = 4;
+        } else if (g_order_count == MAX_ORDERS) {
+            st = CTP_ST_INTERNAL;
+        } else {
+            g_seat_mask[ti][seat] |= legs;
+            g_orders[g_order_count] = (mock_order_t){ uid, r.date, r.train_id, r.from, r.to,
+                                                      CTP_ORDER_ACTIVE, (uint8_t)seat };
+            ctp_booked_seat_t b = { ++g_order_count, seat_of((uint8_t)seat) };
+            n = ctp_encode_book_res(pl, sizeof(pl), free_seats(ti, legs), &b, 1);
+        }
+        log_info(rid, "BOOK %s train=%u %u->%u -> %s", c->sess.username, r.train_id,
+                 r.from, r.to, ctp_status_name(st));
+        break;
+    }
+
+    case CTP_OP_CANCEL: {
+        uint32_t oid;
+        if (ctp_decode_u32_body(p->body, h->length, &oid) < 0) {
+            connbuf_tx_error(tx, rid, CTP_ST_BAD_REQUEST);
+            return;
+        }
+        mock_order_t *o = oid >= 1 && oid <= g_order_count ? &g_orders[oid - 1] : NULL;
+        if (!o || o->user_id != uid || o->state != CTP_ORDER_ACTIVE) {
+            st = CTP_ST_NOT_OWNER;
+            break;
+        }
+        uint8_t legs = ctp_leg_mask(o->from, o->to);
+        ti = train_index(o->train_id);
+        g_seat_mask[ti][o->seat] &= (uint8_t)~legs;
+        o->state = CTP_ORDER_CANCELLED;
+        st = CTP_ST_OK;
+        ctp_put_u32(pl, oid);
+        ctp_put_u32(pl + 4, free_seats(ti, legs));
+        n = 8;
+        break;
+    }
+
+    case CTP_OP_ORDER: {
+        uint32_t date;
+        if (ctp_decode_u32_body(p->body, h->length, &date) < 0) {
+            connbuf_tx_error(tx, rid, CTP_ST_BAD_REQUEST);
+            return;
+        }
+        /* 超過 CTP_ORDERS_MAX 筆時回最新的那幾筆：從最後往前收，再反轉 */
+        static ctp_order_entry_t e[CTP_ORDERS_MAX];
+        size_t cnt = 0;
+        for (uint32_t i = g_order_count; i-- > 0 && cnt < CTP_ORDERS_MAX;) {
+            const mock_order_t *o = &g_orders[i];
+            if (o->user_id == uid && (date == CTP_DATE_ALL || o->date == date))
+                e[cnt++] = (ctp_order_entry_t){ i + 1, o->date, o->train_id, o->from, o->to,
+                                                o->state, seat_of(o->seat) };
+        }
+        for (size_t a = 0, b = cnt; a + 1 < b; a++, b--) {
+            ctp_order_entry_t t = e[a];
+            e[a] = e[b - 1];
+            e[b - 1] = t;
+        }
+        st = CTP_ST_OK;
+        n = ctp_encode_order_res(pl, sizeof(pl), e, cnt);
+        break;
+    }
+
+    default:
+        connbuf_tx_error(tx, rid, CTP_ST_BAD_REQUEST);
+        return;
+    }
+
+    if (n < 0) {   /* 編碼失敗只可能是程式錯誤 */
+        st = CTP_ST_INTERNAL;
+        n = 0;
+    }
+    if (st != CTP_ST_OK && st != CTP_ST_SOLD_OUT)
+        n = 0;
+    connbuf_tx_response(tx, rid, st, pl, (size_t)n);
+}
+
+static void handle_request(conn_t *c, const ctp_packet_t *p)
+{
+    const ctp_header_t *h = &p->hdr;
+    connbuf_tx_t *tx = &c->cb.tx;
+    uint8_t pl[16];
 
     log_packet(LV_DEBUG, "RX", h);
 
@@ -120,61 +407,14 @@ static void handle_request(conn_t *c, const ctp_packet_t *p)
         break;
 
     case CTP_OP_QUERY:
-        if (ctp_decode_u32_body(p->body, h->length, &v) < 0) {
-            connbuf_tx_error(tx, h->request_id, CTP_ST_BAD_REQUEST);
-            break;
-        }
-        ctp_put_u32(pl, v);
-        ctp_put_u32(pl + 4, g_remaining);
-        ctp_put_u32(pl + 8, 50);
-        connbuf_tx_response(tx, h->request_id, CTP_ST_OK, pl, 12);
-        break;
-
-    case CTP_OP_BOOK: {
-        if (ctp_decode_u32_body(p->body, h->length, &v) < 0) {
-            connbuf_tx_error(tx, h->request_id, CTP_ST_BAD_REQUEST);
-            break;
-        }
-        uint32_t uid = c->sess.user_id;
-        if (uid <= SEC_DEFAULT_ACCOUNTS && g_order_of_user[uid]) {
-            st = CTP_ST_ALREADY_BOOKED;
-            connbuf_tx_response(tx, h->request_id, st, NULL, 0);
-        } else if (g_remaining == 0) {
-            st = CTP_ST_SOLD_OUT;
-            ctp_put_u32(pl, 0);
-            connbuf_tx_response(tx, h->request_id, st, pl, 4);
-        } else {
-            st = CTP_ST_OK;
-            g_remaining--;
-            uint32_t oid = g_next_order++;
-            if (uid <= SEC_DEFAULT_ACCOUNTS)
-                g_order_of_user[uid] = oid;
-            ctp_put_u32(pl, oid);
-            ctp_put_u32(pl + 4, g_remaining);
-            connbuf_tx_response(tx, h->request_id, st, pl, 8);
-        }
-        log_info(h->request_id, "BOOK %s -> %s", c->sess.username, ctp_status_name(st));
-        break;
-    }
-
+    case CTP_OP_BOOK:
     case CTP_OP_CANCEL:
     case CTP_OP_ORDER:
-        /* 票務由 C 實作；mock 只回 BAD_REQUEST 以外的合法格式 */
-        if (ctp_decode_u32_body(p->body, h->length, &v) < 0) {
-            connbuf_tx_error(tx, h->request_id, CTP_ST_BAD_REQUEST);
-            break;
-        }
-        if (h->opcode == CTP_OP_ORDER) {
-            uint32_t oid = c->sess.user_id <= SEC_DEFAULT_ACCOUNTS
-                               ? g_order_of_user[c->sess.user_id] : 0;
-            ctp_put_u32(pl, oid ? 1 : 0);
-            ctp_put_u32(pl + 4, oid);
-            ctp_put_u32(pl + 8, v);
-            ctp_put_u32(pl + 12, CTP_ORDER_ACTIVE);
-            connbuf_tx_response(tx, h->request_id, CTP_ST_OK, pl, oid ? 16 : 4);
-        } else {
-            connbuf_tx_response(tx, h->request_id, CTP_ST_NOT_OWNER, NULL, 0);
-        }
+    case CTP_OP_TRAINS:
+        if (g_legacy)
+            handle_v1(c, p);
+        else
+            handle_v2(c, p);
         break;
 
     default:
@@ -271,14 +511,23 @@ int main(int argc, char **argv)
 {
     uint16_t port = 9000;
     int opt;
-    while ((opt = getopt(argc, argv, "p:t:i:v")) != -1) {
+    while ((opt = getopt(argc, argv, "p:d:t:i:Lv")) != -1) {
         switch (opt) {
         case 'p': port = (uint16_t)atoi(optarg); break;
+        case 'd':
+            g_sale_date = (uint32_t)strtoul(optarg, NULL, 10);
+            if (!ctp_date_valid(g_sale_date)) {
+                fprintf(stderr, "invalid date: %s (want YYYYMMDD)\n", optarg);
+                return 2;
+            }
+            break;
         case 't': g_partial_timeout_ms = atoi(optarg); break;
         case 'i': g_idle_timeout_ms = atoi(optarg); break;
+        case 'L': g_legacy = 1; break;
         case 'v': log_set_level(LV_DEBUG); break;
         default:
-            fprintf(stderr, "usage: %s [-p port] [-t partial_ms] [-i idle_ms] [-v]\n", argv[0]);
+            fprintf(stderr, "usage: %s [-p port] [-d YYYYMMDD] [-t partial_ms] [-i idle_ms] [-L] [-v]\n",
+                    argv[0]);
             return 2;
         }
     }

@@ -62,6 +62,10 @@ class Server:
         args = [path, "-p", str(port)]
         if os.path.basename(path) == "server":
             args += ["-w", "4", "-o", os.path.join(BUILD, f"orders-test-{port}.log")]
+        if os.path.basename(path) == "mock_server":
+            # TEMP (CTP v2 migration): the clients still send v1 bodies, so run the
+            # mock in legacy mode. Remove "-L" once client/ speaks v2.
+            args += ["-L"]
         if idle_ms:
             args += ["-i", str(idle_ms)]
         self.log = open(os.path.join(BUILD, f"server-test-{port}.log"), "w")

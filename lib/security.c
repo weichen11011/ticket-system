@@ -150,6 +150,7 @@ ctp_status_t session_authorize(const session_t *s, uint8_t opcode)
     case CTP_OP_BOOK:
     case CTP_OP_CANCEL:
     case CTP_OP_ORDER:
+    case CTP_OP_TRAINS:
         return s->authenticated ? CTP_ST_OK : CTP_ST_AUTH_REQUIRED;
     default:
         return CTP_ST_BAD_REQUEST;
