@@ -2,6 +2,7 @@
 #
 #   make        編譯函式庫、Server、Client（有原始碼的才編）
 #   make lib    只編譯 build/libnetutil.so
+#   make gui    編譯 GTK 版 Client build/gui（需要 libgtk-3-dev；make 偵測到 GTK 時也會自動編）
 #   make test   執行 tests/ 下的驗收測試
 #   make clean  清除編譯產物
 #
@@ -34,6 +35,14 @@ DEMO_OBJS := $(DEMO_SRCS:%.c=$(OBJ)/%.o)
 # Client（A）：client.c 為互動 CLI；stress_test.c + benchmark.c 為壓測器
 CLIENT_SRCS := $(wildcard client/client.c)
 STRESS_SRCS := $(strip $(wildcard client/stress_test.c) $(wildcard client/benchmark.c))
+# GUI（A）：client/gui.c 需要 GTK 3（libgtk-3-dev）。偵測到 GTK 才編進 make；
+# 沒有 GTK 時 make 照常成功，只略過 GUI。GTK 標頭以 -isystem 引入，避免其警告混進輸出
+GUI_SRCS := $(wildcard client/gui.c)
+HAVE_GTK := $(if $(GUI_SRCS),$(shell pkg-config --exists gtk+-3.0 2>/dev/null && echo yes))
+ifeq ($(HAVE_GTK),yes)
+GTK_CFLAGS := $(patsubst -I%,-isystem %,$(shell pkg-config --cflags gtk+-3.0))
+GTK_LIBS   := $(shell pkg-config --libs gtk+-3.0)
+endif
 
 BINS :=
 ifneq ($(SERVER_SRCS),)
@@ -45,6 +54,9 @@ endif
 ifneq ($(STRESS_SRCS),)
 BINS += $(BUILD)/stress_test
 endif
+ifeq ($(HAVE_GTK),yes)
+BINS += $(BUILD)/gui
+endif
 
 # D 的測試程式
 TEST_BINS := $(BUILD)/test_protocol $(BUILD)/mock_server
@@ -52,9 +64,22 @@ TEST_BINS := $(BUILD)/test_protocol $(BUILD)/mock_server
 # 有 demo 原始碼才把 C 的併發測試加進 make test
 TEST_RACE := $(if $(DEMO_SRCS),test-race)
 
-.PHONY: all lib test test-lib test-py test-race clean
+.PHONY: all lib gui test test-lib test-py test-race clean
 
 all: lib $(BINS)
+ifneq ($(GUI_SRCS),)
+ifneq ($(HAVE_GTK),yes)
+	@echo "note: GTK 3 not found, skipping build/gui (install libgtk-3-dev to build it)"
+endif
+endif
+
+# make gui：明確要 GUI 時，缺 GTK 就直接報錯說明
+ifeq ($(HAVE_GTK),yes)
+gui: $(BUILD)/gui
+else
+gui:
+	@echo "error: $(if $(GUI_SRCS),GTK 3 not found; install libgtk-3-dev to build build/gui,client/gui.c not found)" >&2; exit 1
+endif
 
 lib: $(LIBNAME)
 
@@ -78,6 +103,12 @@ $(BUILD)/client: $(CLIENT_SRCS:%.c=$(OBJ)/%.o) $(LIBNAME)
 
 $(BUILD)/stress_test: $(STRESS_SRCS:%.c=$(OBJ)/%.o) $(LIBNAME)
 	$(CC) -o $@ $(STRESS_SRCS:%.c=$(OBJ)/%.o) -L$(BUILD) -lnetutil $(RPATH) $(LDLIBS) -lm
+
+# GUI 目的檔額外帶 GTK 的 include 路徑；連結時加上 GTK 函式庫
+$(OBJ)/client/gui.o: override CFLAGS += $(GTK_CFLAGS)
+
+$(BUILD)/gui: $(GUI_SRCS:%.c=$(OBJ)/%.o) $(LIBNAME)
+	$(CC) -o $@ $(GUI_SRCS:%.c=$(OBJ)/%.o) -L$(BUILD) -lnetutil $(RPATH) $(GTK_LIBS) $(LDLIBS)
 
 $(BUILD)/test_protocol: $(OBJ)/tests/test_protocol.o $(LIBNAME)
 	$(CC) -o $@ $< -L$(BUILD) -lnetutil $(RPATH) $(LDLIBS)
