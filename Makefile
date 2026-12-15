@@ -2,7 +2,7 @@
 #
 #   make        編譯函式庫、Server、Client（有原始碼的才編）
 #   make lib    只編譯 build/libnetutil.so
-#   make test   執行 tests/ 下的驗收測試
+#   make test   執行 tests/ 下的驗收測試（會先編好需要的執行檔）
 #   make clean  清除編譯產物
 #
 # 產物一律放在 build/（目的檔在 build/obj/）；執行檔以 rpath=$ORIGIN 找到同目錄的 libnetutil.so，
@@ -88,7 +88,9 @@ $(BUILD)/mock_server: $(OBJ)/tests/mock_server.o $(LIBNAME)
 $(BUILD)/demo: $(DEMO_OBJS)
 	$(CC) -o $@ $^ $(LDLIBS)
 
-test: test-lib test-py $(TEST_RACE)
+# 驗收測試會直接執行 build/server 等執行檔，所以先把 $(BINS) 編好，
+# 剛 clone 或 make clean 後直接 make test 也能跑
+test: $(BINS) test-lib test-py $(TEST_RACE)
 	@for t in tests/test_*.py; do \
 	    case $$t in tests/test_protocol.py|tests/test_race_condition.py) continue ;; esac; \
 	    echo "== $$t"; $(PYTHON) $$t || exit 1; \
