@@ -19,6 +19,7 @@ const char *ctp_opcode_name(uint8_t opcode)
     case CTP_OP_ORDER:     return "ORDER";
     case CTP_OP_HEARTBEAT: return "HEARTBEAT";
     case CTP_OP_LOGOUT:    return "LOGOUT";
+    case CTP_OP_TRAINS:    return "TRAINS";
     case CTP_OP_RESPONSE:  return "RESPONSE";
     case CTP_OP_ERROR:     return "ERROR";
     default:               return "UNKNOWN";
@@ -42,13 +43,15 @@ const char *ctp_status_name(uint16_t status)
     case CTP_ST_BAD_REQUEST:    return "BAD_REQUEST";
     case CTP_ST_NOT_FOUND:      return "NOT_FOUND";
     case CTP_ST_INTERNAL:       return "INTERNAL";
+    case CTP_ST_INVALID_ROUTE:  return "INVALID_ROUTE";
+    case CTP_ST_NOT_SUPPORTED:  return "NOT_SUPPORTED";
     default:                    return "UNKNOWN_STATUS";
     }
 }
 
 int ctp_opcode_is_request(uint8_t opcode)
 {
-    return opcode >= CTP_OP_LOGIN && opcode <= CTP_OP_LOGOUT;
+    return opcode >= CTP_OP_LOGIN && opcode <= CTP_OP_TRAINS;
 }
 
 /* ------------------------------------------------------------------ */
@@ -271,5 +274,311 @@ int ctp_decode_status(const uint8_t *body, size_t len, uint16_t *status)
     if (len < 2)
         return -1;
     *status = ctp_get_u16(body);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* v2：車站、車次、日期                                                */
+/* ------------------------------------------------------------------ */
+
+int ctp_station_valid(uint8_t id)
+{
+    return id >= CTP_STN_TAIPEI && id <= CTP_STN_KAOHSIUNG;
+}
+
+const char *ctp_station_name(uint8_t id)
+{
+    static const char *const names[CTP_STATION_COUNT] = {
+        "Taipei", "Taoyuan", "Hsinchu", "Taichung", "Chiayi", "Tainan", "Kaohsiung" };
+    return ctp_station_valid(id) ? names[id - 1] : "?";
+}
+
+int ctp_train_southbound(uint32_t train_id)
+{
+    return (train_id & 1u) != 0;
+}
+
+int ctp_route_matches_train(uint32_t train_id, uint8_t from, uint8_t to)
+{
+    if (!ctp_station_valid(from) || !ctp_station_valid(to) || from == to)
+        return 0;
+    return ctp_train_southbound(train_id) ? from < to : from > to;
+}
+
+uint8_t ctp_leg_mask(uint8_t from, uint8_t to)
+{
+    if (!ctp_station_valid(from) || !ctp_station_valid(to) || from == to)
+        return 0;
+    unsigned lo = from < to ? from : to, hi = from < to ? to : from;
+    /* 區段 lo..hi-1（站號 1 起算）= bit lo-1 .. hi-2 */
+    return (uint8_t)(((1u << (hi - 1u)) - 1u) & ~((1u << (lo - 1u)) - 1u));
+}
+
+int ctp_date_valid(uint32_t yyyymmdd)
+{
+    uint32_t y = yyyymmdd / 10000u, m = yyyymmdd / 100u % 100u, d = yyyymmdd % 100u;
+    static const uint8_t mdays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (y < 1 || y > 9999 || m < 1 || m > 12 || d < 1)
+        return 0;
+    int leap = (y % 4u == 0 && y % 100u != 0) || y % 400u == 0;
+    return d <= (uint32_t)mdays[m - 1] + (m == 2 && leap);
+}
+
+/* ------------------------------------------------------------------ */
+/* v2：請求 Body                                                       */
+/* ------------------------------------------------------------------ */
+
+static int all_zero(const uint8_t *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        if (p[i])
+            return 0;
+    return 1;
+}
+
+int ctp_encode_trains_req(uint8_t *out, size_t cap, const ctp_trains_req_t *r)
+{
+    if (cap < CTP_TRAINS_REQ_SIZE)
+        return -1;
+    ctp_put_u32(out, r->date);
+    out[4] = r->from;
+    out[5] = r->to;
+    out[6] = out[7] = 0;
+    return (int)CTP_TRAINS_REQ_SIZE;
+}
+
+ctp_status_t ctp_decode_trains_req(const uint8_t *body, size_t len, ctp_trains_req_t *r)
+{
+    if (len != CTP_TRAINS_REQ_SIZE || !all_zero(body + 6, 2))
+        return CTP_ST_BAD_REQUEST;
+    r->date = ctp_get_u32(body);
+    r->from = body[4];
+    r->to   = body[5];
+    return CTP_ST_OK;
+}
+
+int ctp_encode_query_req(uint8_t *out, size_t cap, const ctp_query_req_t *r)
+{
+    if (cap < CTP_QUERY_REQ_SIZE)
+        return -1;
+    ctp_put_u32(out, r->date);
+    ctp_put_u32(out + 4, r->train_id);
+    out[8]  = r->from;
+    out[9]  = r->to;
+    out[10] = r->cls;
+    out[11] = 0;
+    return (int)CTP_QUERY_REQ_SIZE;
+}
+
+ctp_status_t ctp_decode_query_req(const uint8_t *body, size_t len, ctp_query_req_t *r)
+{
+    if (len != CTP_QUERY_REQ_SIZE || body[11] != 0)
+        return CTP_ST_BAD_REQUEST;
+    r->date     = ctp_get_u32(body);
+    r->train_id = ctp_get_u32(body + 4);
+    r->from     = body[8];
+    r->to       = body[9];
+    r->cls      = body[10];
+    if (r->date == 0 || r->cls > CTP_CLASS_BUSINESS)
+        return CTP_ST_BAD_REQUEST;
+    return CTP_ST_OK;
+}
+
+int ctp_encode_book_req(uint8_t *out, size_t cap, const ctp_book_req_t *r)
+{
+    if (cap < CTP_BOOK_REQ_SIZE)
+        return -1;
+    ctp_put_u32(out, r->date);
+    ctp_put_u32(out + 4, r->train_id);
+    out[8]  = r->from;
+    out[9]  = r->to;
+    out[10] = r->cls;
+    out[11] = r->seat_pref;
+    out[12] = r->qty;
+    out[13] = out[14] = out[15] = 0;
+    return (int)CTP_BOOK_REQ_SIZE;
+}
+
+ctp_status_t ctp_decode_book_req(const uint8_t *body, size_t len, ctp_book_req_t *r)
+{
+    if (len != CTP_BOOK_REQ_SIZE || !all_zero(body + 13, 3))
+        return CTP_ST_BAD_REQUEST;
+    r->date      = ctp_get_u32(body);
+    r->train_id  = ctp_get_u32(body + 4);
+    r->from      = body[8];
+    r->to        = body[9];
+    r->cls       = body[10];
+    r->seat_pref = body[11];
+    r->qty       = body[12];
+    if (r->date == 0 || r->cls > CTP_CLASS_BUSINESS || r->seat_pref > CTP_SEAT_PREF_AISLE ||
+        r->qty < 1 || r->qty > CTP_QTY_MAX)
+        return CTP_ST_BAD_REQUEST;
+    return CTP_ST_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* v2：RESPONSE 結果欄位                                               */
+/* ------------------------------------------------------------------ */
+
+static void put_seat(uint8_t *p, const ctp_seat_t *s)
+{
+    p[0] = s->car;
+    p[1] = s->row;
+    p[2] = (uint8_t)s->seat;
+    p[3] = s->cls;
+}
+
+static void get_seat(const uint8_t *p, ctp_seat_t *s)
+{
+    s->car  = p[0];
+    s->row  = p[1];
+    s->seat = (char)p[2];
+    s->cls  = p[3];
+}
+
+int ctp_encode_trains_res(uint8_t *out, size_t cap, const ctp_trains_dates_t *d,
+                          const ctp_train_entry_t *trains, size_t count)
+{
+    size_t need = CTP_TRAINS_RES_HEAD + count * CTP_TRAIN_ENTRY_SIZE;
+    if (count > CTP_TRAINS_MAX || cap < need || (count && !trains))
+        return -1;
+    ctp_put_u16(out, (uint16_t)count);
+    ctp_put_u32(out + 2, d->date);
+    ctp_put_u32(out + 6, d->first_date);
+    ctp_put_u32(out + 10, d->last_date);
+    uint8_t *p = out + CTP_TRAINS_RES_HEAD;
+    for (size_t i = 0; i < count; i++, p += CTP_TRAIN_ENTRY_SIZE) {
+        ctp_put_u32(p, trains[i].train_id);
+        ctp_put_u16(p + 4, trains[i].depart);
+        ctp_put_u16(p + 6, trains[i].arrive);
+        ctp_put_u32(p + 8, trains[i].left_standard);
+        ctp_put_u32(p + 12, trains[i].left_business);
+    }
+    return (int)need;
+}
+
+int ctp_decode_trains_res(const uint8_t *pl, size_t len, ctp_trains_dates_t *d,
+                          ctp_train_entry_t *trains, size_t cap, size_t *count)
+{
+    if (len < CTP_TRAINS_RES_HEAD)
+        return -1;
+    size_t n = ctp_get_u16(pl);
+    if (len != CTP_TRAINS_RES_HEAD + n * CTP_TRAIN_ENTRY_SIZE || n > cap)
+        return -1;
+    d->date       = ctp_get_u32(pl + 2);
+    d->first_date = ctp_get_u32(pl + 6);
+    d->last_date  = ctp_get_u32(pl + 10);
+    const uint8_t *p = pl + CTP_TRAINS_RES_HEAD;
+    for (size_t i = 0; i < n; i++, p += CTP_TRAIN_ENTRY_SIZE) {
+        trains[i].train_id      = ctp_get_u32(p);
+        trains[i].depart        = ctp_get_u16(p + 4);
+        trains[i].arrive        = ctp_get_u16(p + 6);
+        trains[i].left_standard = ctp_get_u32(p + 8);
+        trains[i].left_business = ctp_get_u32(p + 12);
+    }
+    *count = n;
+    return 0;
+}
+
+int ctp_encode_query_res(uint8_t *out, size_t cap, uint32_t train_id,
+                         uint32_t remaining, uint32_t total)
+{
+    if (cap < CTP_QUERY_RES_SIZE)
+        return -1;
+    ctp_put_u32(out, train_id);
+    ctp_put_u32(out + 4, remaining);
+    ctp_put_u32(out + 8, total);
+    return (int)CTP_QUERY_RES_SIZE;
+}
+
+int ctp_decode_query_res(const uint8_t *pl, size_t len, uint32_t *train_id,
+                         uint32_t *remaining, uint32_t *total)
+{
+    if (len != CTP_QUERY_RES_SIZE)
+        return -1;
+    *train_id  = ctp_get_u32(pl);
+    *remaining = ctp_get_u32(pl + 4);
+    *total     = ctp_get_u32(pl + 8);
+    return 0;
+}
+
+int ctp_encode_book_res(uint8_t *out, size_t cap, uint32_t remaining,
+                        const ctp_booked_seat_t *seats, size_t count)
+{
+    size_t need = CTP_BOOK_RES_HEAD + count * CTP_BOOKED_SEAT_SIZE;
+    if (count > CTP_BOOK_SEATS_MAX || cap < need || (count && !seats))
+        return -1;
+    ctp_put_u32(out, remaining);
+    out[4] = (uint8_t)count;
+    out[5] = out[6] = out[7] = 0;
+    uint8_t *p = out + CTP_BOOK_RES_HEAD;
+    for (size_t i = 0; i < count; i++, p += CTP_BOOKED_SEAT_SIZE) {
+        ctp_put_u32(p, seats[i].order_id);
+        put_seat(p + 4, &seats[i].seat);
+    }
+    return (int)need;
+}
+
+int ctp_decode_book_res(const uint8_t *pl, size_t len, uint32_t *remaining,
+                        ctp_booked_seat_t *seats, size_t cap, size_t *count)
+{
+    if (len < CTP_BOOK_RES_HEAD || !all_zero(pl + 5, 3))
+        return -1;
+    size_t n = pl[4];
+    if (len != CTP_BOOK_RES_HEAD + n * CTP_BOOKED_SEAT_SIZE || n > cap)
+        return -1;
+    *remaining = ctp_get_u32(pl);
+    const uint8_t *p = pl + CTP_BOOK_RES_HEAD;
+    for (size_t i = 0; i < n; i++, p += CTP_BOOKED_SEAT_SIZE) {
+        seats[i].order_id = ctp_get_u32(p);
+        get_seat(p + 4, &seats[i].seat);
+    }
+    *count = n;
+    return 0;
+}
+
+int ctp_encode_order_res(uint8_t *out, size_t cap,
+                         const ctp_order_entry_t *orders, size_t count)
+{
+    size_t need = CTP_ORDER_RES_HEAD + count * CTP_ORDER_ENTRY_SIZE;
+    if (count > CTP_ORDERS_MAX || cap < need || (count && !orders))
+        return -1;
+    ctp_put_u16(out, (uint16_t)count);
+    out[2] = out[3] = 0;
+    uint8_t *p = out + CTP_ORDER_RES_HEAD;
+    for (size_t i = 0; i < count; i++, p += CTP_ORDER_ENTRY_SIZE) {
+        ctp_put_u32(p, orders[i].order_id);
+        ctp_put_u32(p + 4, orders[i].date);
+        ctp_put_u32(p + 8, orders[i].train_id);
+        p[12] = orders[i].from;
+        p[13] = orders[i].to;
+        p[14] = orders[i].state;
+        p[15] = 0;
+        put_seat(p + 16, &orders[i].seat);
+    }
+    return (int)need;
+}
+
+int ctp_decode_order_res(const uint8_t *pl, size_t len,
+                         ctp_order_entry_t *orders, size_t cap, size_t *count)
+{
+    if (len < CTP_ORDER_RES_HEAD || !all_zero(pl + 2, 2))
+        return -1;
+    size_t n = ctp_get_u16(pl);
+    if (len != CTP_ORDER_RES_HEAD + n * CTP_ORDER_ENTRY_SIZE || n > cap)
+        return -1;
+    const uint8_t *p = pl + CTP_ORDER_RES_HEAD;
+    for (size_t i = 0; i < n; i++, p += CTP_ORDER_ENTRY_SIZE) {
+        if (p[15] != 0)
+            return -1;
+        orders[i].order_id = ctp_get_u32(p);
+        orders[i].date     = ctp_get_u32(p + 4);
+        orders[i].train_id = ctp_get_u32(p + 8);
+        orders[i].from     = p[12];
+        orders[i].to       = p[13];
+        orders[i].state    = p[14];
+        get_seat(p + 16, &orders[i].seat);
+    }
+    *count = n;
     return 0;
 }
