@@ -11,9 +11,11 @@ import argparse
 import os
 import re
 import resource
+import select
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -161,6 +163,100 @@ def test_reconnect(server_path):
         srv.stop()
 
 
+class DropOrderProxy:
+    """TCP proxy that closes the link whenever the client sends ORDER (opcode 0x05)."""
+
+    def __init__(self, target_port):
+        self.port = free_port()
+        self.target = target_port
+        self.lsock = socket.create_server(("127.0.0.1", self.port))
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                c, _ = self.lsock.accept()
+            except OSError:
+                return
+            s = socket.create_connection(("127.0.0.1", self.target))
+            threading.Thread(target=self._up, args=(c, s), daemon=True).start()
+            threading.Thread(target=self._down, args=(c, s), daemon=True).start()
+
+    def _up(self, c, s):
+        buf = b""
+        try:
+            while data := c.recv(65536):
+                buf += data
+                while len(buf) >= 16:
+                    size = 16 + int.from_bytes(buf[4:8], "big")
+                    if buf[3] == 0x05:
+                        raise OSError("drop ORDER")
+                    if len(buf) < size:
+                        break
+                    s.sendall(buf[:size])
+                    buf = buf[size:]
+        except OSError:
+            pass
+        for x in (c, s):
+            try:
+                x.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            x.close()
+
+    def _down(self, c, s):
+        try:
+            while data := s.recv(65536):
+                c.sendall(data)
+        except OSError:
+            pass
+
+    def close(self):
+        self.lsock.close()
+
+
+def test_robustness(server_path):
+    print("[5] CLI input and reconnect edge cases")
+    port = free_port()
+    srv = Server(server_path, port)
+    try:
+        # Several lines arrive in one read() while stdin stays open.
+        p = subprocess.Popen([CLIENT, "-p", str(port), "-H", "0"], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        p.stdin.write(b"login 1997\nquery\norder\n")
+        p.stdin.flush()
+        out, end = b"", time.time() + 3
+        while time.time() < end and b"remaining" not in out:
+            if select.select([p.stdout], [], [], 0.2)[0]:
+                chunk = os.read(p.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                out += chunk
+        early = b"remaining" in out   # seen while stdin was still open
+        p.stdin.close()
+        out += p.stdout.read()
+        p.wait(timeout=10)
+        check("piped lines run without waiting for stdin to close", early,
+              out.decode(errors="replace")[-300:])
+
+        # The server accepts the login but every ORDER drops the link.
+        proxy = DropOrderProxy(port)
+        try:
+            t0 = time.time()
+            out = run_client(proxy.port, "login 1996\norder\n", ["-H", "0", "-r", "2"], timeout=20)
+        except subprocess.TimeoutExpired:
+            out = "timed out (reconnect loop did not stop)"
+        finally:
+            proxy.close()
+        check("reconnect retries instead of recursing when ORDER keeps failing",
+              out.count("Connection lost") == 1 and
+              out.count("Connection dropped again while checking orders") == 2, out[-400:])
+        check("gives up after the retry limit", "Gave up after 2 reconnect attempts" in out
+              and time.time() - t0 < 15, out[-300:])
+    finally:
+        srv.stop()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, help="use a server that is already running (do not start one)")
@@ -193,6 +289,7 @@ def main():
             srv.stop()
     if not args.port:
         test_reconnect(args.server)
+        test_robustness(args.server)
 
     print(f"\n{passed} passed, {failed} failed")
     sys.exit(1 if failed else 0)

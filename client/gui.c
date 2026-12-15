@@ -165,9 +165,13 @@ static void net_reconnect(const char *why)
         int rc = net_login();
         if (rc == 0) {
             post_log("Reconnected as %s; reloading orders", n_user);
+            net_load();
+            if (n_fd < 0) {   /* net_call() only closes the link while reconnecting */
+                post_log("Connection dropped again while reloading");
+                continue;
+            }
             snprintf(msg, sizeof(msg), "Connected as %s", n_user);
             post_conn(ST_ON, msg);
-            net_load();
             n_reconnecting = 0;
             return;
         }

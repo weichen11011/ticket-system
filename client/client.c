@@ -36,6 +36,39 @@ static char     g_pass[CTP_MAX_PASSWORD + 1];   /* for re-login only; never logg
 static uint32_t g_rid;
 static uint64_t g_last_tx_ms;
 static int      g_interactive;
+static int      g_reconnecting;   /* set inside reconnect() so a failed call there cannot recurse */
+
+/*
+ * stdin is read with read(2) into this buffer, not with stdio: fgets() could
+ * pull several piped lines into its own buffer, where poll() cannot see them.
+ */
+static char   g_in[1024];
+static size_t g_in_len;
+
+/* Moves the next line into out. At EOF, or when the buffer is full, a line
+ * without '\n' counts too. Returns 0 when no line is ready. */
+static int take_line(char *out, size_t cap, int eof)
+{
+    char  *nl = memchr(g_in, '\n', g_in_len);
+    size_t n;
+    if (nl)
+        n = (size_t)(nl - g_in) + 1;
+    else if ((eof && g_in_len > 0) || g_in_len == sizeof(g_in))
+        n = g_in_len;
+    else
+        return 0;
+    size_t k = n < cap ? n : cap - 1;
+    memcpy(out, g_in, k);
+    out[k] = '\0';
+    memmove(g_in, g_in + n, g_in_len - n);
+    g_in_len -= n;
+    return 1;
+}
+
+static int line_ready(int eof)
+{
+    return memchr(g_in, '\n', g_in_len) || (eof && g_in_len > 0) || g_in_len == sizeof(g_in);
+}
 
 static uint32_t next_rid(void)
 {
@@ -74,6 +107,8 @@ static int reconnect(const char *why)
     printf("! Connection lost (%s), reconnecting...\n", why);
     log_warn(LOG_NO_REQ, "connection lost (%s), reconnecting", why);
 
+    int rc = -1;
+    g_reconnecting = 1;
     for (int i = 0; i < g_max_retry; i++) {
         int n = (int)(sizeof(k_backoff_s) / sizeof(k_backoff_s[0]));
         int delay = k_backoff_s[i < n ? i : n - 1];
@@ -88,17 +123,28 @@ static int reconnect(const char *why)
         log_info(LOG_NO_REQ, "reconnected after %d attempt(s)", i + 1);
         if (had_login && g_user[0]) {
             if (login(g_user, g_pass, 1) != 0) {
+                if (g_fd < 0)
+                    continue;   /* link dropped during login: try again */
                 printf("  Failed to log in again, please run login manually\n");
-                return 0;
+                rc = 0;
+                break;
             }
             printf("  Logged in again as %s, checking orders first:\n", g_user);
             show_orders();
+            if (g_fd < 0) {
+                printf("  Connection dropped again while checking orders\n");
+                continue;
+            }
         }
-        return 0;
+        rc = 0;
+        break;
     }
-    printf("! Gave up after %d reconnect attempts, type reconnect to try again\n", g_max_retry);
-    log_error(LOG_NO_REQ, "giving up after %d attempts", g_max_retry);
-    return -1;
+    g_reconnecting = 0;
+    if (rc != 0) {
+        printf("! Gave up after %d reconnect attempts, type reconnect to try again\n", g_max_retry);
+        log_error(LOG_NO_REQ, "giving up after %d attempts", g_max_retry);
+    }
+    return rc;
 }
 
 /*
@@ -108,7 +154,7 @@ static int reconnect(const char *why)
 static int call(uint8_t op, const void *body, size_t len, uint16_t *st,
                 uint8_t *out, size_t cap, size_t *out_len)
 {
-    if (g_fd < 0 && reconnect("not connected") != 0)
+    if (g_fd < 0 && (g_reconnecting || reconnect("not connected") != 0))
         return -1;
     uint32_t rid = next_rid();
     int rc = ctp_call(g_fd, op, rid, body, len, st, out, cap, out_len);
@@ -122,7 +168,10 @@ static int call(uint8_t op, const void *body, size_t len, uint16_t *st,
         printf("! No response to the BOOK request (%s). After reconnecting, your orders "
                "will be checked first; decide from that whether to book again.\n",
                nu_strerror(rc));
-    reconnect(nu_strerror(rc));
+    if (g_reconnecting)
+        disconnect();   /* reconnect() sees g_fd < 0 and retries */
+    else
+        reconnect(nu_strerror(rc));
     return -1;
 }
 
@@ -405,9 +454,10 @@ int main(int argc, char **argv)
     for (;;) {
         uint64_t now = nu_now_ms();
         int sleeping = sleep_until > now;
-        if (!stdin_open && !sleeping)
+        int have_line = !sleeping && line_ready(!stdin_open);
+        if (!stdin_open && !sleeping && !have_line)
             break;
-        if (g_interactive && !sleeping) {
+        if (g_interactive && !sleeping && !have_line) {
             printf("> ");
             fflush(stdout);
         }
@@ -423,10 +473,12 @@ int main(int argc, char **argv)
             if (timeout < 0 || left < timeout)
                 timeout = left;
         }
+        if (have_line)
+            timeout = 0;   /* a buffered line is waiting: just check the socket */
 
         struct pollfd pfd[2];
         int nfds = 0, sock_i = -1, in_i = -1;
-        if (stdin_open && !sleeping) {
+        if (stdin_open && !sleeping && !have_line) {
             in_i = nfds;
             pfd[nfds++] = (struct pollfd){ .fd = STDIN_FILENO, .events = POLLIN };
         }
@@ -448,13 +500,20 @@ int main(int argc, char **argv)
             on_socket_event();
             continue;
         }
-        if (in_i >= 0 && pfd[in_i].revents) {
-            if (!fgets(line, sizeof(line), stdin)) {
-                stdin_open = 0;
-                continue;
-            }
+        if (have_line) {
+            take_line(line, sizeof(line), !stdin_open);
             if (dispatch(line, &sleep_until))
                 break;
+            continue;
+        }
+        if (in_i >= 0 && pfd[in_i].revents) {
+            ssize_t n = read(STDIN_FILENO, g_in + g_in_len, sizeof(g_in) - g_in_len);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                stdin_open = 0;
+            else
+                g_in_len += (size_t)n;
             continue;
         }
         if (g_fd >= 0 && g_hb_ms > 0 && nu_now_ms() - g_last_tx_ms >= (uint64_t)g_hb_ms) {
