@@ -53,7 +53,7 @@ static int rail_request(BConn *c, const ctp_packet_t *p, uint32_t sale_date)
  if (st != CTP_ST_OK) return connbuf_tx_error(&c->cb.tx, h->request_id, st);
  int route = h->opcode == CTP_OP_TRAINS || h->opcode == CTP_OP_QUERY || h->opcode == CTP_OP_BOOK;
  int has_train = h->opcode == CTP_OP_QUERY || h->opcode == CTP_OP_BOOK;
- if (date && date != sale_date) st = CTP_ST_NOT_FOUND;
+ if (route && date != sale_date) st = CTP_ST_NOT_FOUND;
  else if (route && (!ctp_station_valid(from) || !ctp_station_valid(to) || from == to)) st = CTP_ST_INVALID_ROUTE;
  else if (has_train && (train < 101 || train > 134)) st = CTP_ST_NOT_FOUND;
  else if (has_train && !ctp_route_matches_train(train, from, to)) st = CTP_ST_INVALID_ROUTE;

@@ -45,8 +45,11 @@ def check_rail(exe, port, directory, options, date):
                 for op, body in [('TRAINS', trains_body(0, 1, 7)),
                                  ('QUERY', query_body(date, 102, 7, 1)),
                                  ('BOOK', book_body(date, 101, 1, 7)),
-                                 ('ORDER', u32(0)), ('CANCEL', u32(1))]:
+                                 ('CANCEL', u32(1))]:
                     check(op, body, 'NOT_SUPPORTED', 'RESPONSE')
+                # ORDER filters history by date independently of the current sale date.
+                for order_date in (0, date, date - 1):
+                    check('ORDER', u32(order_date), 'NOT_SUPPORTED', 'RESPONSE')
                 cli = ['python3', 'tools/ticket-admin.py', '--directory', str(admin)]
                 snapshot = subprocess.check_output([*cli, 'status'], text=True)
                 assert str(date) in snapshot and '活動 #1' not in snapshot
