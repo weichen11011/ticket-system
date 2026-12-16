@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Acceptance tests for the stress tester and the CLI client.
+"""Acceptance tests for the stress tester and the CLI client (CTP v2 rail booking).
 
 Usage:
     tests/test_concurrency.py                        # starts build/mock_server
@@ -22,7 +22,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
 STRESS = os.path.join(BUILD, "stress_test")
 CLIENT = os.path.join(BUILD, "client")
-TICKETS = 50
+SEATS = 50                 # seats per train
+FULL_TRAIN = 101           # stress test 1: everyone books Taipei -> Kaohsiung
+SPLIT_TRAIN = 103          # stress test 2: half book 1 -> 4, half book 4 -> 7
+SPLIT_CLIENTS = 100
 
 passed = failed = 0
 
@@ -57,17 +60,15 @@ def wait_port(port, timeout=5.0):
 class Server:
     """Runs a server for the duration of a test; SIGINT on stop so it frees IPC."""
 
-    def __init__(self, path, port, idle_ms=None):
+    def __init__(self, path, port, idle_ms=None, date=None):
         self.port = port
         args = [path, "-p", str(port)]
         if os.path.basename(path) == "server":
             args += ["-w", "4", "-o", os.path.join(BUILD, f"orders-test-{port}.log")]
-        if os.path.basename(path) == "mock_server":
-            # TEMP (CTP v2 migration): the clients still send v1 bodies, so run the
-            # mock in legacy mode. Remove "-L" once client/ speaks v2.
-            args += ["-L"]
         if idle_ms:
             args += ["-i", str(idle_ms)]
+        if date:
+            args += ["-d", str(date)]
         self.log = open(os.path.join(BUILD, f"server-test-{port}.log"), "w")
         self.proc = subprocess.Popen(args, stdout=self.log, stderr=subprocess.STDOUT)
         if not wait_port(port):
@@ -106,16 +107,16 @@ def run_client(port, script, extra=(), timeout=30):
 
 
 def test_stress(port, n):
-    print(f"[1] {n} connections book {TICKETS} tickets at once")
-    rc, out, err = run_stress(port, n)
+    print(f"[1] {n} connections book train {FULL_TRAIN} Taipei -> Kaohsiung ({SEATS} seats) at once")
+    rc, out, err = run_stress(port, n, ["-T", str(FULL_TRAIN), "-R", "1-7"])
     print("\n".join("      " + l for l in out.splitlines() if not l.startswith("RESULT")))
     r = parse_result(out)
     check("stress tester exits normally (exit 0)", rc == 0, f"exit={rc} {err.strip()[-200:]}")
     if not r:
         check("prints a RESULT line", False, out[-300:])
         return
-    check(f"{TICKETS} OK", r["ok"] == TICKETS, f"ok={r['ok']}")
-    check(f"{n - TICKETS} SOLD_OUT", r["sold_out"] == n - TICKETS, f"sold_out={r['sold_out']}")
+    check(f"{SEATS} OK", r["ok"] == SEATS, f"ok={r['ok']}")
+    check(f"{n - SEATS} SOLD_OUT", r["sold_out"] == n - SEATS, f"sold_out={r['sold_out']}")
     check("0 unexpected errors (timeouts, disconnects, already booked...)", r["unexpected"] == 0,
           f"unexpected={r['unexpected']}")
     check(f"latency samples = {n}", r["samples"] == n, f"samples={r['samples']}")
@@ -125,8 +126,28 @@ def test_stress(port, n):
           m.group(0) if m else "no CHECK line")
 
 
+def test_split(port):
+    n = SPLIT_CLIENTS
+    print(f"[2] {n} connections split train {SPLIT_TRAIN}: half Taipei -> Taichung, "
+          "half Taichung -> Kaohsiung")
+    rc, out, err = run_stress(port, n, ["-T", str(SPLIT_TRAIN), "-R", "1-4,4-7"])
+    print("\n".join("      " + l for l in out.splitlines() if not l.startswith("RESULT")))
+    r = parse_result(out)
+    check("stress tester exits normally (exit 0)", rc == 0, f"exit={rc} {err.strip()[-200:]}")
+    if not r:
+        check("prints a RESULT line", False, out[-300:])
+        return
+    check(f"all {n} OK (each seat is sold twice, once per half)", r["ok"] == n, f"ok={r['ok']}")
+    check("0 unexpected errors", r["unexpected"] == 0, f"unexpected={r['unexpected']}")
+    m = re.search(r"^CHECK remaining=(\d+) total=(\d+)", out, re.M)
+    check("Taipei -> Kaohsiung has 0 seats left", bool(m) and int(m.group(1)) == 0,
+          m.group(0) if m else "no CHECK line")
+    out = run_client(port, f"login {n + 2}\nbook {SPLIT_TRAIN} Taipei Kaohsiung\nquit\n")
+    check("CLI: booking the whole trip afterwards is sold out", "Sold out" in out, out[-300:])
+
+
 def test_abort():
-    print("[2] round is aborted when the server is unreachable")
+    print("[3] round is aborted when the server is unreachable")
     t0 = time.time()
     rc, out, err = run_stress(free_port(), 20, ["-c", "1000"])
     check("exit 2 and prints ABORTED", rc == 2 and "ABORTED" in out, f"exit={rc}")
@@ -135,34 +156,41 @@ def test_abort():
 
 
 def test_cli(port, n):
-    print("[3] CLI basic operations")
-    user = min(n + 2, 2000)   # not used by the stress or checker accounts
-    out = run_client(port, f"login {user}\nquery\nbook\norder\nlogout\nbook\n"
-                           f"login user{user:04d} wrongpass\nquit\n")
-    check("login succeeds", f"Logged in as user{user:04d}" in out, out[-300:])
-    check("query shows 0 tickets left", "remaining 0 / " in out, out[-300:])
+    print("[4] CLI basic operations")
+    user = min(n + 3, 2000)   # not used by the stress or checker accounts
+    out = run_client(port, f"login {user}\ntrains Taipei Kaohsiung\nquery {FULL_TRAIN} 1 7\n"
+                           f"book {FULL_TRAIN} 1 7\nbook {FULL_TRAIN} 7 1\norder\nlogout\n"
+                           f"book {FULL_TRAIN} 1 7\nlogin user{user:04d} wrongpass\nquit\n")
+    check("login succeeds and learns the travel date",
+          f"Logged in as user{user:04d}" in out and "Travel date: " in out, out[-300:])
+    check("trains lists 17 southbound trains; the last arrives 01:00+1",
+          "17 trains" in out and re.search(r"133\s+22:00\s+01:00\+1", out) is not None, out[-300:])
+    check("query shows 0 seats left", "0 / 50 seats left" in out, out[-300:])
     check("book after sold out says \"Sold out\"", "Sold out" in out, out[-300:])
+    check("wrong direction returns INVALID_ROUTE", "INVALID_ROUTE" in out, out[-300:])
     check("no orders", "No orders yet" in out, out[-300:])
     check("book after logout is rejected (AUTH_REQUIRED)", "AUTH_REQUIRED" in out, out[-300:])
     check("wrong password returns AUTH_FAIL", "AUTH_FAIL" in out, out[-300:])
 
 
 def test_reconnect(server_path):
-    print("[4] CLI auto-reconnect (server idle timeout 2 s, CLI heartbeat off)")
+    print("[5] CLI auto-reconnect (server idle timeout 2 s, CLI heartbeat off)")
     port = free_port()
     srv = Server(server_path, port, idle_ms=2000)
     try:
-        out = run_client(port, "login 1999\nbook\nsleep 4\nquery\n", ["-H", "0"])
+        out = run_client(port, "login 1999\nbook 105 Taipei Kaohsiung\nsleep 4\n"
+                               "query 105 Taipei Kaohsiung\n", ["-H", "0"])
         check("detects that the server closed the connection", "Connection lost" in out, out[-400:])
         check("reconnects and logs in again",
               "Reconnected" in out and "Logged in again as user1999" in out, out[-400:])
         check("checks orders first after reconnecting; the order is still active",
-              re.search(r"Order \d+\s+event 1\s+active", out) is not None, out[-400:])
-        check("can keep querying after reconnecting", "remaining 49 / " in out, out[-400:])
+              re.search(r"Order \d+ .*train 105\s+Taipei -> Kaohsiung .*active", out) is not None,
+              out[-400:])
+        check("can keep querying after reconnecting", "49 / 50 seats left" in out, out[-400:])
 
-        out = run_client(port, "login 1998\nsleep 4\nquery\n", ["-H", "500"])
+        out = run_client(port, "login 1998\nsleep 4\nquery 105 1 7\n", ["-H", "500"])
         check("with heartbeat on, the idle timeout does not close the connection",
-              "Connection lost" not in out and "remaining" in out, out[-400:])
+              "Connection lost" not in out and "seats left" in out, out[-400:])
     finally:
         srv.stop()
 
@@ -220,23 +248,23 @@ class DropOrderProxy:
 
 
 def test_robustness(server_path):
-    print("[5] CLI input and reconnect edge cases")
+    print("[6] CLI input and reconnect edge cases")
     port = free_port()
     srv = Server(server_path, port)
     try:
         # Several lines arrive in one read() while stdin stays open.
         p = subprocess.Popen([CLIENT, "-p", str(port), "-H", "0"], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        p.stdin.write(b"login 1997\nquery\norder\n")
+        p.stdin.write(b"login 1997\nquery 101 1 7\norder\n")
         p.stdin.flush()
         out, end = b"", time.time() + 3
-        while time.time() < end and b"remaining" not in out:
+        while time.time() < end and b"seats left" not in out:
             if select.select([p.stdout], [], [], 0.2)[0]:
                 chunk = os.read(p.stdout.fileno(), 65536)
                 if not chunk:
                     break
                 out += chunk
-        early = b"remaining" in out   # seen while stdin was still open
+        early = b"seats left" in out   # seen while stdin was still open
         p.stdin.close()
         out += p.stdout.read()
         p.wait(timeout=10)
@@ -258,6 +286,57 @@ def test_robustness(server_path):
         check("gives up after the retry limit", "Gave up after 2 reconnect attempts" in out
               and time.time() - t0 < 15, out[-300:])
     finally:
+        srv.stop()
+
+
+def read_until(p, needle, timeout):
+    """Reads a child's stdout until needle shows up; returns what was read."""
+    out, end = b"", time.time() + timeout
+    while time.time() < end and needle not in out:
+        if select.select([p.stdout], [], [], 0.2)[0]:
+            chunk = os.read(p.stdout.fileno(), 65536)
+            if not chunk:
+                break
+            out += chunk
+    return out
+
+
+def test_dates(server_path):
+    print("[7] travel date comes from the server (TRAINS date=0)")
+    port = free_port()
+    srv = Server(server_path, port, date=20261231)
+    try:
+        out = run_client(port, "login 1995\nbook 107 Taipei Kaohsiung\norder\n")
+        check("server started with -d 20261231: the client books that day unchanged",
+              "Travel date: 2026-12-31" in out and "Booked!" in out and
+              re.search(r"Order \d+\s+2026-12-31\s+train 107", out) is not None, out[-300:])
+    finally:
+        srv.stop()
+
+    port = free_port()
+    srv = Server(server_path, port, date=20261224)
+    p = subprocess.Popen([CLIENT, "-p", str(port), "-H", "0"], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        p.stdin.write(b"login 1994\n")
+        p.stdin.flush()
+        out = read_until(p, b"Travel date: 2026-12-24", 3)
+        srv.stop()                                   # restart on another date
+        srv = Server(server_path, port, date=20261225)
+        out += read_until(p, b"Travel date: 2026-12-25", 10)
+        p.stdin.write(b"query 101 Taipei Kaohsiung\nquit\n")
+        p.stdin.flush()
+        p.stdin.close()
+        out += p.stdout.read()
+        p.wait(timeout=10)
+        text = out.decode(errors="replace")
+        check("server restarted on another date: the client reconnects and shows it",
+              "Connection lost" in text and "Travel date: 2026-12-25" in text, text[-400:])
+        check("queries after the restart use the new date",
+              "Train 101 on 2026-12-25" in text, text[-300:])
+    finally:
+        if p.poll() is None:
+            p.kill()
         srv.stop()
 
 
@@ -286,6 +365,7 @@ def main():
     print(f"Server: 127.0.0.1:{port} ({'external' if args.port else os.path.basename(args.server)})")
     try:
         test_stress(port, args.clients)
+        test_split(port)
         test_abort()
         test_cli(port, args.clients)
     finally:
@@ -294,6 +374,7 @@ def main():
     if not args.port:
         test_reconnect(args.server)
         test_robustness(args.server)
+        test_dates(args.server)
 
     print(f"\n{passed} passed, {failed} failed")
     sys.exit(1 if failed else 0)

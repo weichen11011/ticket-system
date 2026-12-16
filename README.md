@@ -39,7 +39,7 @@ make BUILD=build-asan CFLAGS='-O1 -g -fsanitize=address,undefined' LDLIBS='-fsan
 ./build/server -p 9000 -w 8 -v          # 8 個 Worker；Ctrl+C 正常關機並清理 IPC
 ./build/client -p 9000                  # 互動式 CLI，輸入 help 看指令
 ./build/gui -p 9000                     # GTK 版 Client（需要 make gui）
-./build/stress_test -p 9000 -n 100      # 100 條連線同時搶票
+./build/stress_test -p 9000 -n 100      # 100 條連線同時搶 101 車次全程票
 ```
 
 Server 的完整參數、唯讀管理指令（`tools/ticket-admin.py`）和 1,000 連線驗收步驟見 [README-B.md](README-B.md)。
@@ -66,6 +66,7 @@ python3 tests/test_reliability.py --server build/server --clients 1000   # 需�
 |---|---|
 | `client/client.c` | 互動式 CLI |
 | `client/gui.c` | GTK 3 桌面版 Client；所有 socket I/O 在網路執行緒上，視窗不會卡住 |
+| `client/rail.h` | CLI、GUI、壓測器共用的站名解析與時間、日期、座位格式 |
 | `client/stress_test.c` | pthread 壓測器，一條連線一個執行緒 |
 | `client/benchmark.c`、`benchmark.h` | 結果分類、p50 / p95 / p99 延遲（單調時鐘）、吞吐量、CSV 匯出 |
 | `tests/test_concurrency.py` | 壓測器與 CLI 的驗收測試，`make test` 會執行 |
@@ -73,20 +74,30 @@ python3 tests/test_reliability.py --server build/server --clients 1000   # 需�
 ### CLI
 
 ```bash
-./build/client [-h host] [-p port] [-u user -w pass] [-e event] [-t io_ms] [-H heartbeat_ms] [-r max_retry] [-v]
+./build/client [-h host] [-p port] [-u user -w pass] [-t io_ms] [-H heartbeat_ms] [-r max_retry] [-v]
 ```
+
+站名可以打英文站名或站號 1–7。單號車次南下（台北 → 高雄）、雙號北上。
 
 | 指令 | 說明 |
 |---|---|
-| `login <user> <password>`、`login <number>` | 登入；`login 1` 等於 `user0001` / `pass0001` |
-| `query` | 查詢剩餘票數 |
-| `book` | 購票 |
-| `order` | 列出自己的訂單 |
+| `login <user> <password>`、`login <number>` | 登入；`login 1` 等於 `user0001` / `pass0001`。登入後自動送 `TRAINS date=0` 取得乘車日 |
+| `trains <from> <to>` | 列出該路段所有班次的發車、到站時間與剩餘座位；隔天到站顯示成 `01:00+1` |
+| `query <train> <from> <to>` | 查某班車某路段的剩餘座位 |
+| `book <train> <from> <to>` | 訂一席，例如 `book 101 Taipei Taichung`，回傳車廂與座位 |
+| `order` | 列出自己所有日期的訂單（路段、座位、狀態） |
 | `cancel <order ID>` | 取消訂單 |
 | `logout`、`hb`、`reconnect` | 登出、立刻送一次心跳、手動重連 |
 | `sleep <seconds>`、`quit` | 等待（心跳照常，測試用）、離開 |
 
-GUI 用法相同：`./build/gui [-h host] [-p port] [-u user] [-w password]`。
+GUI：`./build/gui [-h host] [-p port] [-u user] [-w password]`。選起訖站（⇄ 切換南下、北上）後列出班次，
+選一班按「Book selected train」或直接雙擊訂票；「Live update」每秒更新剩餘座位，不會打斷捲動和選取。
+
+### 乘車日
+
+Client 不寫死日期：登入後先送 `TRAINS date=0` 取得 Server 目前販售的乘車日，之後的 QUERY、BOOK 都填這個日期。
+Server 用 `-d` 換日期或重啟換日期時，Client 重連後會重新取得；收到 `NOT_FOUND` 也會重新確認。
+BOOK 不會自動改到新日期重送，由使用者確認後再訂。
 
 ### 可靠性
 
@@ -100,9 +111,13 @@ CLI 與 GUI 用同一套規則：
 ### 壓測器
 
 ```bash
-./build/stress_test [-h host] [-p port] [-n N] [-u first_user] [-e event] [-m book|query] [-k K] [-o latency.csv] [-v]
+./build/stress_test [-h host] [-p port] [-n N] [-u first_user] [-T train] [-R routes] [-d date]
+                   [-m book|query] [-k K] [-o latency.csv] [-v]
 ```
 
+- 所有連線搶同一班車（`-T`，預設 101）。`-R` 指定路段，預設 `1-7`（全程）；多個路段如 `-R 1-4,4-7` 時，
+  第 i 條連線用第 i % 路段數個路段，用來驗證分段販售：50 席可以同時賣給 50 個 1→4 和 50 個 4→7。
+- 開始前用 `TRAINS date=0` 取得乘車日（或用 `-d` 指定），結束後在新連線上 QUERY 全程與各路段的剩餘座位做核對。
 - 所有執行緒先登入、在同步閘門等待，再同時送出 BOOK。任何一條登入失敗就中止這一輪，閘門不會卡住。
 - 每條執行緒 256 KB stack，並自動調高檔案描述元上限，可以開 1,000 條以上的連線。
 - `-m query` 只查詢不購票，用來量吞吐量；`-o` 把每個請求的延遲寫成 CSV。

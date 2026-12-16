@@ -1,16 +1,21 @@
 /*
- * gui.c - GTK 3 desktop client for a single event.
+ * gui.c - GTK 3 desktop client for CTP v2 rail booking.
+ *
+ * Pick a route, see every train on it with departure, arrival and free seats,
+ * book the selected train, and manage your orders.
  *
  * All socket I/O runs on one network thread so the window never freezes. The
  * UI thread hands it jobs through a queue and receives results through
  * g_idle_add(). Reliability follows the CLI: heartbeat while idle, reconnect
  * with 1/2/4 s backoff, log in again and reload orders, never resend a BOOK.
+ * The travel date always comes from TRAINS date=0, as the protocol advises.
  *
  *   ./build/gui [-h host] [-p port] [-u user] [-w password]
  */
 #include "logger.h"
 #include "netutil.h"
 #include "protocol.h"
+#include "rail.h"
 #include "security.h"
 
 #include <gtk/gtk.h>
@@ -21,40 +26,42 @@
 #include <string.h>
 #include <unistd.h>
 
-#define EVENT_ID     1u
 #define TICK_MS      1000
 #define HEARTBEAT_MS 5000
 #define IO_MS        5000
 #define MAX_RETRY    5
-#define MAX_ORDERS   32
+#define MAX_ORDERS   64
+#define MAX_TRAINS   64
 
 typedef enum {
-    J_LOGIN, J_LOGOUT, J_QUERY, J_BOOK, J_CANCEL, J_HEARTBEAT, J_QUIT
+    J_LOGIN, J_LOGOUT, J_TRAINS, J_BOOK, J_CANCEL, J_HEARTBEAT, J_QUIT
 } job_kind_t;
 
 typedef struct {
     job_kind_t kind;
-    uint32_t   order_id;
+    uint32_t   order_id;                 /* J_CANCEL */
+    uint32_t   train, date;              /* J_BOOK */
+    uint8_t    from, to;                 /* J_LOGIN, J_TRAINS, J_BOOK */
     char       host[64];
     uint16_t   port;
     char       user[CTP_MAX_USERNAME + 1];
     char       pass[CTP_MAX_PASSWORD + 1];
 } job_t;
 
-typedef enum { R_LOG, R_CONN, R_STOCK, R_ORDERS, R_DONE } res_kind_t;
+typedef enum { R_LOG, R_CONN, R_TRAINS, R_TICKET, R_ORDERS, R_DONE } res_kind_t;
 typedef enum { ST_OFF, ST_BUSY, ST_ON } conn_level_t;
 
 typedef struct {
-    uint32_t id, event, state;
-} order_t;
-
-typedef struct {
-    res_kind_t   kind;
-    char         text[160];
-    conn_level_t level;                  /* R_CONN */
-    uint32_t     remaining, total;       /* R_STOCK */
-    unsigned     norders;                /* R_ORDERS */
-    order_t      orders[MAX_ORDERS];
+    res_kind_t        kind;
+    char              text[200];
+    conn_level_t      level;             /* R_CONN */
+    uint32_t          date;              /* R_TRAINS */
+    uint8_t           from, to;          /* R_TRAINS */
+    uint32_t          order_id;          /* R_TICKET */
+    unsigned          ntrains;
+    ctp_train_entry_t trains[MAX_TRAINS];
+    unsigned          norders;           /* R_ORDERS */
+    ctp_order_entry_t orders[MAX_ORDERS];
 } result_t;
 
 static GAsyncQueue *g_jobs;
@@ -70,6 +77,9 @@ static char     n_host[64];
 static uint16_t n_port;
 static char     n_user[CTP_MAX_USERNAME + 1];
 static char     n_pass[CTP_MAX_PASSWORD + 1];   /* for re-login only; never logged */
+static uint8_t  n_from = CTP_STN_TAIPEI, n_to = CTP_STN_KAOHSIUNG;   /* route shown */
+static ctp_train_entry_t n_trains[MAX_TRAINS];  /* last TRAINS reply for that route */
+static size_t   n_ntrains;
 
 static gboolean ui_apply(gpointer p);
 
@@ -84,6 +94,19 @@ static void post_log(const char *fmt, ...)
     result_t *r = g_new0(result_t, 1);
     va_list ap;
     r->kind = R_LOG;
+    va_start(ap, fmt);
+    g_vsnprintf(r->text, sizeof(r->text), fmt, ap);
+    va_end(ap);
+    post(r);
+}
+
+static void post_ticket(uint32_t order_id, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
+static void post_ticket(uint32_t order_id, const char *fmt, ...)
+{
+    result_t *r = g_new0(result_t, 1);
+    va_list ap;
+    r->kind = R_TICKET;
+    r->order_id = order_id;
     va_start(ap, fmt);
     g_vsnprintf(r->text, sizeof(r->text), fmt, ap);
     va_end(ap);
@@ -203,70 +226,135 @@ static int net_call(uint8_t op, const void *body, size_t len, uint16_t *st,
     return -1;
 }
 
-static void net_query(void)
+static const char *route_status(uint16_t st)
 {
-    uint8_t body[4], out[16];
-    size_t n = 0;
+    if (st == CTP_ST_INVALID_ROUTE)
+        return "INVALID_ROUTE (odd trains run southbound, even trains northbound)";
+    return ctp_status_name(st);
+}
+
+/* TRAINS date=0 for the current route; posts the list and the date it is for. */
+static void net_trains(void)
+{
+    static uint8_t out[CTP_MAX_BODY];
+    static ctp_train_entry_t all[CTP_TRAINS_MAX];
+    ctp_trains_req_t req = { .date = CTP_DATE_DEFAULT, .from = n_from, .to = n_to };
+    uint8_t body[CTP_TRAINS_REQ_SIZE];
+    ctp_trains_dates_t d;
+    size_t n = 0, cnt = 0;
     uint16_t st;
-    ctp_put_u32(body, EVENT_ID);
-    if (net_call(CTP_OP_QUERY, body, sizeof(body), &st, out, sizeof(out), &n) != 0)
+
+    ctp_encode_trains_req(body, sizeof(body), &req);
+    if (net_call(CTP_OP_TRAINS, body, sizeof(body), &st, out, sizeof(out), &n) != 0)
         return;
-    if (st != CTP_ST_OK || n < 12) {
-        post_log("Query: %s", ctp_status_name(st));
+    if (st != CTP_ST_OK) {
+        post_log("Train list: %s", route_status(st));
         return;
     }
+    if (ctp_decode_trains_res(out, n, &d, all, CTP_TRAINS_MAX, &cnt) != 0) {
+        post_log("Train list: malformed reply");
+        return;
+    }
+    n_ntrains = cnt < MAX_TRAINS ? cnt : MAX_TRAINS;
+    memcpy(n_trains, all, n_ntrains * sizeof(all[0]));
+
     result_t *r = g_new0(result_t, 1);
-    r->kind = R_STOCK;
-    r->remaining = ctp_get_u32(out + 4);
-    r->total = ctp_get_u32(out + 8);
+    r->kind = R_TRAINS;
+    r->date = d.date;
+    r->from = n_from;
+    r->to = n_to;
+    r->ntrains = (unsigned)n_ntrains;
+    memcpy(r->trains, n_trains, n_ntrains * sizeof(n_trains[0]));
     post(r);
 }
 
 static void net_orders(void)
 {
-    uint8_t body[4], out[CTP_MAX_BODY];
-    size_t n = 0;
+    static uint8_t out[CTP_MAX_BODY];
+    static ctp_order_entry_t all[CTP_ORDERS_MAX];
+    uint8_t body[4];
+    size_t n = 0, cnt = 0;
     uint16_t st;
-    ctp_put_u32(body, EVENT_ID);
+
+    ctp_put_u32(body, CTP_DATE_ALL);
     if (net_call(CTP_OP_ORDER, body, sizeof(body), &st, out, sizeof(out), &n) != 0)
         return;
-    if (st != CTP_ST_OK || n < 4) {
+    if (st != CTP_ST_OK) {
         post_log("Order list: %s", ctp_status_name(st));
         return;
     }
-    result_t *r = g_new0(result_t, 1);
-    uint32_t cnt = ctp_get_u32(out);
-    r->kind = R_ORDERS;
-    for (uint32_t i = 0; i < cnt && i < MAX_ORDERS && 4 + (i + 1) * 12 <= n; i++) {
-        const uint8_t *e = out + 4 + i * 12;
-        r->orders[i] = (order_t){ ctp_get_u32(e), ctp_get_u32(e + 4), ctp_get_u32(e + 8) };
-        r->norders++;
+    if (ctp_decode_order_res(out, n, all, CTP_ORDERS_MAX, &cnt) != 0) {
+        post_log("Order list: malformed reply");
+        return;
     }
+    /* the server lists oldest first; keep the newest when there are too many */
+    size_t skip = cnt > MAX_ORDERS ? cnt - MAX_ORDERS : 0;
+    result_t *r = g_new0(result_t, 1);
+    r->kind = R_ORDERS;
+    r->norders = (unsigned)(cnt - skip);
+    memcpy(r->orders, all + skip, r->norders * sizeof(all[0]));
     post(r);
 }
 
 static void net_load(void)
 {
     net_orders();
-    net_query();
+    if (n_fd >= 0)
+        net_trains();
 }
 
-static void net_book(void)
+static const ctp_train_entry_t *cached_train(uint32_t id)
 {
-    uint8_t body[4], out[16];
+    for (size_t i = 0; i < n_ntrains; i++)
+        if (n_trains[i].train_id == id)
+            return &n_trains[i];
+    return NULL;
+}
+
+static void net_book(const job_t *j)
+{
+    ctp_book_req_t req = { .date = j->date, .train_id = j->train, .from = j->from, .to = j->to,
+                           .cls = CTP_CLASS_ANY, .seat_pref = CTP_SEAT_PREF_NONE, .qty = 1 };
+    uint8_t body[CTP_BOOK_REQ_SIZE], out[64];
+    const char *f = ctp_station_name(j->from), *t = ctp_station_name(j->to);
     size_t n = 0;
     uint16_t st;
-    ctp_put_u32(body, EVENT_ID);
+    char d[16];
+
+    ctp_encode_book_req(body, sizeof(body), &req);
     if (net_call(CTP_OP_BOOK, body, sizeof(body), &st, out, sizeof(out), &n) != 0)
         return;
-    if (st == CTP_ST_OK && n >= 8)
-        post_log("Booked! Order #%u, %u tickets left", ctp_get_u32(out), ctp_get_u32(out + 4));
-    else if (st == CTP_ST_SOLD_OUT)
-        post_log("Sold out");
-    else if (st == CTP_ST_ALREADY_BOOKED)
-        post_log("You already have an active order (one ticket per account)");
-    else
-        post_log("Book: %s", ctp_status_name(st));
+    rail_date(j->date, d);
+    if (st == CTP_ST_OK) {
+        ctp_booked_seat_t seat;
+        uint32_t left;
+        size_t cnt = 0;
+        if (ctp_decode_book_res(out, n, &left, &seat, 1, &cnt) == 0 && cnt == 1) {
+            const ctp_train_entry_t *e = j->from == n_from && j->to == n_to ? cached_train(j->train) : NULL;
+            char s[8], dep[16] = "", arr[16] = "";
+            if (e) {
+                rail_time(e->depart, dep);
+                rail_time(e->arrive, arr);
+            }
+            post_log("Booked! Order #%u: train %u, %s -> %s, car %u seat %s", seat.order_id,
+                     j->train, f, t, seat.seat.car, rail_seat(&seat.seat, s));
+            post_ticket(seat.order_id, "Train %u  ·  %s\n%s %s  →  %s %s\nCar %u  ·  Seat %s  ·  Order #%u",
+                        j->train, d, f, dep, t, arr, seat.seat.car, s, seat.order_id);
+        } else {
+            post_log("Booked, but the reply was malformed; see My orders");
+        }
+    } else if (st == CTP_ST_SOLD_OUT) {
+        post_log("Sold out: no seat is free all the way from %s to %s on train %u", f, t, j->train);
+    } else if (st == CTP_ST_ALREADY_BOOKED) {
+        post_log("You already have an active order on train %u for %s (one per train per day)",
+                 j->train, d);
+    } else if (st == CTP_ST_NOT_FOUND) {
+        /* The server may sell another date now: the reload below shows it.
+         * Never rebook by ourselves; the user should see the new date first. */
+        post_log("Not found on %s: nothing was booked; check the date and book again", d);
+    } else {
+        post_log("Book: %s", route_status(st));
+    }
     net_load();
 }
 
@@ -308,6 +396,8 @@ static void net_handle(const job_t *j)
         n_port = j->port;
         g_strlcpy(n_user, j->user, sizeof(n_user));
         g_strlcpy(n_pass, j->pass, sizeof(n_pass));
+        n_from = j->from;
+        n_to = j->to;
         post_conn(ST_BUSY, "Connecting...");
         switch (net_login()) {
         case 0:
@@ -330,13 +420,15 @@ static void net_handle(const job_t *j)
         post_log("Logged out");
         post_conn(ST_OFF, "Disconnected");
         return;
-    case J_QUERY:
+    case J_TRAINS:
+        n_from = j->from;
+        n_to = j->to;
         if (n_logged_in)
-            net_query();
+            net_trains();
         return;
     case J_BOOK:
         if (n_logged_in)
-            net_book();
+            net_book(j);
         return;
     case J_CANCEL:
         if (n_logged_in)
@@ -374,17 +466,44 @@ static gpointer net_main(gpointer unused)
 
 /* ---- UI thread ---- */
 
+enum { COL_TRAIN, COL_DEPART, COL_ARRIVE, COL_SEATS, COL_LEFT, N_COLS };
+
 static struct {
-    GtkWidget *window, *host, *port, *user, *pass, *login_btn, *logout_btn;
-    GtkWidget *status, *stock, *bar, *book_btn, *refresh_btn, *live, *orders, *log;
-    int        alive, logged_in, busy, pending;
-    gint64     last_tx_ms;
+    GtkWidget    *window, *host, *port, *user, *pass, *login_btn, *logout_btn, *status;
+    GtkWidget    *from, *to, *swap_btn, *date_lbl, *trains, *book_btn, *refresh_btn, *live;
+    GtkWidget    *ticket, *orders, *log;
+    GtkListStore *store;
+    int           alive, logged_in, busy, pending, filling;
+    uint32_t      date, sel_train;       /* sel_train survives list refreshes */
+    uint32_t      ticket_order;          /* order shown under "Your ticket" */
+    uint8_t       list_from, list_to;    /* route of the list on screen */
+    gint64        last_tx_ms;
 } ui;
 
-static void push_job(job_kind_t kind, uint32_t order_id)
+static uint8_t combo_station(GtkWidget *combo)
+{
+    return (uint8_t)(gtk_combo_box_get_active(GTK_COMBO_BOX(combo)) + 1);
+}
+
+static job_t *new_job(job_kind_t kind)
 {
     job_t *j = g_new0(job_t, 1);
     j->kind = kind;
+    j->from = combo_station(ui.from);
+    j->to = combo_station(ui.to);
+    return j;
+}
+
+static void send_job(job_t *j)
+{
+    ui.pending++;
+    ui.last_tx_ms = g_get_monotonic_time() / 1000;
+    g_async_queue_push(g_jobs, j);
+}
+
+static void push_job(job_kind_t kind, uint32_t order_id)
+{
+    job_t *j = new_job(kind);
     j->order_id = order_id;
     if (kind == J_LOGIN) {
         g_strlcpy(j->host, gtk_entry_get_text(GTK_ENTRY(ui.host)), sizeof(j->host));
@@ -392,9 +511,7 @@ static void push_job(job_kind_t kind, uint32_t order_id)
         g_strlcpy(j->user, gtk_entry_get_text(GTK_ENTRY(ui.user)), sizeof(j->user));
         g_strlcpy(j->pass, gtk_entry_get_text(GTK_ENTRY(ui.pass)), sizeof(j->pass));
     }
-    ui.pending++;
-    ui.last_tx_ms = g_get_monotonic_time() / 1000;
-    g_async_queue_push(g_jobs, j);
+    send_job(j);
 }
 
 static void ui_log(const char *text)
@@ -423,7 +540,7 @@ static void ui_update_sensitivity(void)
     gtk_widget_set_sensitive(ui.pass, idle_out);
     gtk_widget_set_sensitive(ui.login_btn, idle_out);
     gtk_widget_set_sensitive(ui.logout_btn, ui.logged_in);
-    gtk_widget_set_sensitive(ui.book_btn, ui.logged_in);
+    gtk_widget_set_sensitive(ui.book_btn, ui.logged_in && ui.sel_train && ui.date);
     gtk_widget_set_sensitive(ui.refresh_btn, ui.logged_in);
     gtk_widget_set_sensitive(ui.orders, ui.logged_in);
 }
@@ -431,7 +548,7 @@ static void ui_update_sensitivity(void)
 static void ui_set_conn(const result_t *r)
 {
     static const char *const colour[] = { "#c62828", "#ef6c00", "#2e7d32" };
-    gchar *markup = g_markup_printf_escaped("<span foreground='%s'>\u25cf</span>  %s",
+    gchar *markup = g_markup_printf_escaped("<span foreground='%s'>●</span>  %s",
                                             colour[r->level], r->text);
     gtk_label_set_markup(GTK_LABEL(ui.status), markup);
     g_free(markup);
@@ -440,21 +557,70 @@ static void ui_set_conn(const result_t *r)
     ui_update_sensitivity();
 }
 
-static void ui_set_stock(uint32_t remaining, uint32_t total)
+static void ui_set_trains(const result_t *r)
 {
-    gchar *markup = remaining
-        ? g_strdup_printf("<span size='xx-large' weight='bold'>%u</span>  / %u tickets left",
-                          remaining, total)
-        : g_strdup_printf("<span size='xx-large' weight='bold'>Sold out</span>  (%u tickets)",
-                          total);
-    gtk_label_set_markup(GTK_LABEL(ui.stock), markup);
+    char d[16], dep[16], arr[16], seats[24];
+    GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(ui.trains));
+    GtkTreeIter it, keep;
+    int found = 0;
+
+    if (r->date != ui.date && ui.date)
+        ui_log("The server now sells another travel date; the list shows it");
+    ui.date = r->date;
+    ui.list_from = r->from;
+    ui.list_to = r->to;
+    gchar *markup = g_markup_printf_escaped("Travel date <b>%s</b>   ·   %s → %s",
+                                            rail_date(r->date, d), ctp_station_name(r->from),
+                                            ctp_station_name(r->to));
+    gtk_label_set_markup(GTK_LABEL(ui.date_lbl), markup);
     g_free(markup);
 
-    gchar *sold = g_strdup_printf("%u sold", total - remaining);
-    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(ui.bar),
-                                  total ? (double)(total - remaining) / total : 0.0);
-    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(ui.bar), sold);
-    g_free(sold);
+    /* Same trains as on screen (the live update case): rewrite the rows in
+     * place so the scroll position and selection stay where the user left them. */
+    GtkTreeModel *m = GTK_TREE_MODEL(ui.store);
+    int same = gtk_tree_model_iter_n_children(m, NULL) == (gint)r->ntrains;
+    for (unsigned i = 0; same && i < r->ntrains; i++) {
+        guint id = 0;
+        gtk_tree_model_iter_nth_child(m, &it, NULL, (gint)i);
+        gtk_tree_model_get(m, &it, COL_TRAIN, &id, -1);
+        same = id == r->trains[i].train_id;
+    }
+
+    ui.filling = 1;   /* clearing the store fires "changed"; keep sel_train */
+    if (!same)
+        gtk_list_store_clear(ui.store);
+    for (unsigned i = 0; i < r->ntrains; i++) {
+        const ctp_train_entry_t *e = &r->trains[i];
+        if (e->left_standard)
+            snprintf(seats, sizeof(seats), "%u", e->left_standard);
+        else
+            snprintf(seats, sizeof(seats), "Sold out");
+        if (same)
+            gtk_tree_model_iter_nth_child(m, &it, NULL, (gint)i);
+        else
+            gtk_list_store_append(ui.store, &it);
+        gtk_list_store_set(ui.store, &it, COL_TRAIN, e->train_id,
+                           COL_DEPART, rail_time(e->depart, dep), COL_ARRIVE, rail_time(e->arrive, arr),
+                           COL_SEATS, seats, COL_LEFT, e->left_standard, -1);
+        if (e->train_id == ui.sel_train) {
+            keep = it;
+            found = 1;
+        }
+    }
+    if (found && !same)
+        gtk_tree_selection_select_iter(sel, &keep);
+    else if (!found)
+        ui.sel_train = 0;
+    ui.filling = 0;
+    ui_update_sensitivity();
+}
+
+static void ui_set_ticket(uint32_t order_id, const char *text)
+{
+    ui.ticket_order = order_id;
+    gchar *markup = g_markup_printf_escaped("<span size='large'>%s</span>", text);
+    gtk_label_set_markup(GTK_LABEL(ui.ticket), markup);
+    g_free(markup);
 }
 
 static void on_cancel_clicked(GtkButton *btn, gpointer unused)
@@ -465,7 +631,7 @@ static void on_cancel_clicked(GtkButton *btn, gpointer unused)
                                             GTK_MESSAGE_QUESTION, GTK_BUTTONS_YES_NO,
                                             "Cancel order #%u?", id);
     gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dlg),
-                                             "The ticket goes back on sale.");
+                                             "The seat goes back on sale.");
     if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_YES)
         push_job(J_CANCEL, id);
     gtk_widget_destroy(dlg);
@@ -483,22 +649,32 @@ static void ui_set_orders(const result_t *r)
         gtk_widget_set_halign(none, GTK_ALIGN_START);
         gtk_list_box_insert(GTK_LIST_BOX(ui.orders), none, -1);
     }
-    for (unsigned i = 0; i < r->norders; i++) {
-        const order_t *o = &r->orders[i];
+    for (unsigned i = r->norders; i-- > 0;) {   /* newest first */
+        const ctp_order_entry_t *o = &r->orders[i];
         int active = o->state == CTP_ORDER_ACTIVE;
+        if (!active && o->order_id == ui.ticket_order) {
+            gchar *msg = g_strdup_printf("Order #%u was cancelled", o->order_id);
+            ui_set_ticket(0, msg);
+            g_free(msg);
+        }
+        char d[16], s[8];
         GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-        gchar *name = g_strdup_printf("Order #%u", o->id);
-        GtkWidget *label = gtk_label_new(name);
+        gchar *text = g_strdup_printf("#%u   %s   Train %u   %s → %s   Car %u Seat %s",
+                                      o->order_id, rail_date(o->date, d), o->train_id,
+                                      ctp_station_name(o->from), ctp_station_name(o->to),
+                                      o->seat.car, rail_seat(&o->seat, s));
+        GtkWidget *label = gtk_label_new(text);
         GtkWidget *state = gtk_label_new(active ? "active" : "cancelled");
-        g_free(name);
+        g_free(text);
 
         gtk_widget_set_halign(label, GTK_ALIGN_START);
+        gtk_widget_set_sensitive(label, active);
         gtk_box_pack_start(GTK_BOX(row), label, TRUE, TRUE, 0);
         gtk_box_pack_start(GTK_BOX(row), state, FALSE, FALSE, 0);
         if (active) {
             GtkWidget *cancel = gtk_button_new_with_label("Cancel");
             gtk_style_context_add_class(gtk_widget_get_style_context(cancel), "destructive-action");
-            g_object_set_data(G_OBJECT(cancel), "order", GUINT_TO_POINTER(o->id));
+            g_object_set_data(G_OBJECT(cancel), "order", GUINT_TO_POINTER(o->order_id));
             g_signal_connect(cancel, "clicked", G_CALLBACK(on_cancel_clicked), NULL);
             gtk_box_pack_start(GTK_BOX(row), cancel, FALSE, FALSE, 0);
         }
@@ -514,7 +690,8 @@ static gboolean ui_apply(gpointer p)
         switch (r->kind) {
         case R_LOG:    ui_log(r->text); break;
         case R_CONN:   ui_set_conn(r); break;
-        case R_STOCK:  ui_set_stock(r->remaining, r->total); break;
+        case R_TRAINS: ui_set_trains(r); break;
+        case R_TICKET: ui_set_ticket(r->order_id, r->text); break;
         case R_ORDERS: ui_set_orders(r); break;
         case R_DONE:   if (ui.pending > 0) ui.pending--; break;
         }
@@ -523,14 +700,15 @@ static gboolean ui_apply(gpointer p)
     return G_SOURCE_REMOVE;
 }
 
-/* Live mode polls stock every second; otherwise a heartbeat keeps the link alive. */
+/* Live mode reloads the train list every second; otherwise a heartbeat keeps the link alive. */
 static gboolean on_tick(gpointer unused)
 {
     (void)unused;
     if (!ui.logged_in || ui.pending > 0)
         return G_SOURCE_CONTINUE;
-    if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ui.live)))
-        push_job(J_QUERY, 0);
+    if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ui.live)) &&
+        combo_station(ui.from) != combo_station(ui.to))
+        push_job(J_TRAINS, 0);
     else if (g_get_monotonic_time() / 1000 - ui.last_tx_ms >= HEARTBEAT_MS)
         push_job(J_HEARTBEAT, 0);
     return G_SOURCE_CONTINUE;
@@ -551,18 +729,70 @@ static void on_logout(GtkButton *b, gpointer unused)
     push_job(J_LOGOUT, 0);
 }
 
-static void on_book(GtkButton *b, gpointer unused)
+static void on_route_changed(GtkComboBox *c, gpointer unused)
+{
+    (void)c;
+    (void)unused;
+    if (combo_station(ui.from) == combo_station(ui.to)) {
+        ui_log("Pick two different stations");
+        return;
+    }
+    if (ui.logged_in)
+        push_job(J_TRAINS, 0);
+}
+
+static void on_swap(GtkButton *b, gpointer unused)
 {
     (void)b;
     (void)unused;
-    push_job(J_BOOK, 0);
+    int f = gtk_combo_box_get_active(GTK_COMBO_BOX(ui.from));
+    int t = gtk_combo_box_get_active(GTK_COMBO_BOX(ui.to));
+    g_signal_handlers_block_by_func(ui.from, on_route_changed, NULL);
+    gtk_combo_box_set_active(GTK_COMBO_BOX(ui.from), t);
+    g_signal_handlers_unblock_by_func(ui.from, on_route_changed, NULL);
+    gtk_combo_box_set_active(GTK_COMBO_BOX(ui.to), f);   /* fires one reload */
+}
+
+static void on_train_selected(GtkTreeSelection *sel, gpointer unused)
+{
+    (void)unused;
+    GtkTreeModel *m;
+    GtkTreeIter it;
+    if (ui.filling)
+        return;
+    ui.sel_train = 0;
+    if (gtk_tree_selection_get_selected(sel, &m, &it))
+        gtk_tree_model_get(m, &it, COL_TRAIN, &ui.sel_train, -1);
+    ui_update_sensitivity();
+}
+
+static void on_book(GtkWidget *w, gpointer unused)
+{
+    (void)w;
+    (void)unused;
+    if (!ui.logged_in || !ui.sel_train || !ui.date)
+        return;
+    job_t *j = new_job(J_BOOK);
+    j->train = ui.sel_train;
+    j->date = ui.date;
+    j->from = ui.list_from;   /* the route the user is looking at */
+    j->to = ui.list_to;
+    send_job(j);
+}
+
+static void on_row_activated(GtkTreeView *v, GtkTreePath *p, GtkTreeViewColumn *c, gpointer d)
+{
+    (void)v;
+    (void)p;
+    (void)c;
+    on_book(NULL, d);
 }
 
 static void on_refresh(GtkButton *b, gpointer unused)
 {
     (void)b;
     (void)unused;
-    push_job(J_QUERY, 0);
+    push_job(J_TRAINS, 0);
 }
 
 static void on_destroy(GtkWidget *w, gpointer unused)
@@ -592,11 +822,29 @@ static GtkWidget *entry(const char *text, int width)
     return e;
 }
 
+static GtkWidget *station_combo(uint8_t active)
+{
+    GtkWidget *c = gtk_combo_box_text_new();
+    for (uint8_t id = 1; id <= CTP_STATION_COUNT; id++)
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(c), ctp_station_name(id));
+    gtk_combo_box_set_active(GTK_COMBO_BOX(c), active - 1);
+    return c;
+}
+
+static void add_column(const char *title, int col, float xalign)
+{
+    GtkCellRenderer *r = gtk_cell_renderer_text_new();
+    g_object_set(r, "xalign", xalign, NULL);
+    GtkTreeViewColumn *c = gtk_tree_view_column_new_with_attributes(title, r, "text", col, NULL);
+    gtk_tree_view_column_set_expand(c, TRUE);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(ui.trains), c);
+}
+
 static void build_ui(const char *host, const char *port, const char *user, const char *pass)
 {
     ui.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_window_set_title(GTK_WINDOW(ui.window), "Ticket Booking");
-    gtk_window_set_default_size(GTK_WINDOW(ui.window), 540, 680);
+    gtk_window_set_title(GTK_WINDOW(ui.window), "Rail Ticket Booking");
+    gtk_window_set_default_size(GTK_WINDOW(ui.window), 640, 820);
     g_signal_connect(ui.window, "destroy", G_CALLBACK(on_destroy), NULL);
 
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
@@ -605,7 +853,7 @@ static void build_ui(const char *host, const char *port, const char *user, const
 
     GtkWidget *title = gtk_label_new(NULL);
     gtk_label_set_markup(GTK_LABEL(title),
-                         "<span size='x-large' weight='bold'>Ticket Booking</span>   Event 1");
+                         "<span size='x-large' weight='bold'>Rail Ticket Booking</span>");
     gtk_widget_set_halign(title, GTK_ALIGN_START);
     gtk_box_pack_start(GTK_BOX(box), title, FALSE, FALSE, 0);
 
@@ -641,18 +889,50 @@ static void build_ui(const char *host, const char *port, const char *user, const
     g_signal_connect(ui.pass, "activate", G_CALLBACK(on_login), NULL);
     g_signal_connect(ui.logout_btn, "clicked", G_CALLBACK(on_logout), NULL);
 
-    /* Tickets */
-    gtk_box_pack_start(GTK_BOX(box), section("Tickets"), FALSE, FALSE, 0);
-    ui.stock = gtk_label_new("Log in to see tickets");
-    gtk_widget_set_halign(ui.stock, GTK_ALIGN_START);
-    gtk_box_pack_start(GTK_BOX(box), ui.stock, FALSE, FALSE, 0);
-    ui.bar = gtk_progress_bar_new();
-    gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(ui.bar), TRUE);
-    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(ui.bar), "");
-    gtk_box_pack_start(GTK_BOX(box), ui.bar, FALSE, FALSE, 0);
+    /* Route */
+    gtk_box_pack_start(GTK_BOX(box), section("Route"), FALSE, FALSE, 0);
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    ui.from = station_combo(CTP_STN_TAIPEI);
+    ui.to = station_combo(CTP_STN_KAOHSIUNG);
+    ui.swap_btn = gtk_button_new_with_label("⇄");
+    gtk_widget_set_tooltip_text(ui.swap_btn, "Swap direction");
+    gtk_box_pack_start(GTK_BOX(row), gtk_label_new("From"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), ui.from, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), ui.swap_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), gtk_label_new("To"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), ui.to, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    g_signal_connect(ui.from, "changed", G_CALLBACK(on_route_changed), NULL);
+    g_signal_connect(ui.to, "changed", G_CALLBACK(on_route_changed), NULL);
+    g_signal_connect(ui.swap_btn, "clicked", G_CALLBACK(on_swap), NULL);
+
+    /* Trains */
+    gtk_box_pack_start(GTK_BOX(box), section("Trains"), FALSE, FALSE, 0);
+    ui.date_lbl = gtk_label_new("Log in to see trains");
+    gtk_widget_set_halign(ui.date_lbl, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(box), ui.date_lbl, FALSE, FALSE, 0);
+    ui.store = gtk_list_store_new(N_COLS, G_TYPE_UINT, G_TYPE_STRING, G_TYPE_STRING,
+                                  G_TYPE_STRING, G_TYPE_UINT);
+    ui.trains = gtk_tree_view_new_with_model(GTK_TREE_MODEL(ui.store));
+    g_object_unref(ui.store);
+    add_column("Train", COL_TRAIN, 0.0f);
+    add_column("Departs", COL_DEPART, 0.0f);
+    add_column("Arrives", COL_ARRIVE, 0.0f);
+    add_column("Seats left", COL_SEATS, 1.0f);
+    GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(ui.trains));
+    g_signal_connect(sel, "changed", G_CALLBACK(on_train_selected), NULL);
+    g_signal_connect(ui.trains, "row-activated", G_CALLBACK(on_row_activated), NULL);
+    GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER,
+                                   GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scroll), 200);
+    gtk_container_add(GTK_CONTAINER(scroll), ui.trains);
+    GtkWidget *frame = gtk_frame_new(NULL);
+    gtk_container_add(GTK_CONTAINER(frame), scroll);
+    gtk_box_pack_start(GTK_BOX(box), frame, TRUE, TRUE, 0);
 
     row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    ui.book_btn = gtk_button_new_with_label("Book a ticket");
+    ui.book_btn = gtk_button_new_with_label("Book selected train");
     gtk_style_context_add_class(gtk_widget_get_style_context(ui.book_btn), "suggested-action");
     ui.refresh_btn = gtk_button_new_with_label("Refresh");
     ui.live = gtk_check_button_new_with_label("Live update");
@@ -664,12 +944,23 @@ static void build_ui(const char *host, const char *port, const char *user, const
     g_signal_connect(ui.book_btn, "clicked", G_CALLBACK(on_book), NULL);
     g_signal_connect(ui.refresh_btn, "clicked", G_CALLBACK(on_refresh), NULL);
 
+    /* Last ticket */
+    gtk_box_pack_start(GTK_BOX(box), section("Your ticket"), FALSE, FALSE, 0);
+    ui.ticket = gtk_label_new("Select a train and press Book (or double-click it)");
+    gtk_widget_set_halign(ui.ticket, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(box), ui.ticket, FALSE, FALSE, 0);
+
     /* My orders */
     gtk_box_pack_start(GTK_BOX(box), section("My orders"), FALSE, FALSE, 0);
     ui.orders = gtk_list_box_new();
     gtk_list_box_set_selection_mode(GTK_LIST_BOX(ui.orders), GTK_SELECTION_NONE);
-    GtkWidget *frame = gtk_frame_new(NULL);
-    gtk_container_add(GTK_CONTAINER(frame), ui.orders);
+    scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER,
+                                   GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scroll), 84);
+    gtk_container_add(GTK_CONTAINER(scroll), ui.orders);
+    frame = gtk_frame_new(NULL);
+    gtk_container_add(GTK_CONTAINER(frame), scroll);
     gtk_box_pack_start(GTK_BOX(box), frame, FALSE, FALSE, 0);
 
     /* Activity log */
@@ -679,7 +970,8 @@ static void build_ui(const char *host, const char *port, const char *user, const
     gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(ui.log), FALSE);
     gtk_text_view_set_monospace(GTK_TEXT_VIEW(ui.log), TRUE);
     gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(ui.log), GTK_WRAP_WORD_CHAR);
-    GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
+    scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scroll), 72);
     gtk_container_add(GTK_CONTAINER(scroll), ui.log);
     gtk_box_pack_start(GTK_BOX(box), scroll, TRUE, TRUE, 0);
 
