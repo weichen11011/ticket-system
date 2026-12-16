@@ -1,0 +1,178 @@
+#include "ipc.h"
+#include <assert.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <sys/wait.h>
+
+#define D TICKET_DEFAULT_DATE
+#define WORKER_COUNT 16u
+
+static uint32_t id, remaining;
+static TicketSeat seat;
+
+static TicketStatus book(unsigned account, unsigned train,
+                         unsigned from, unsigned to)
+{
+    return ticket_book(account, D, train, from, to, 1, 1, 0,
+                       &id, &seat, &remaining);
+}
+
+/* Each scenario starts with an empty shared ticket state. */
+static void fresh(void)
+{
+    ipc_cleanup();
+    assert(ipc_init() == 0);
+}
+
+static void test_full_route_and_seat_order(void)
+{
+    fresh();
+    for (unsigned i = 1; i <= STOCK; i++) {
+        assert(book(i, 101, 1, 7) == T_OK);
+        assert(seat.row == (i - 1) / 4 + 1 &&
+               seat.seat == (char)('A' + (i - 1) % 4) && seat.car == 1);
+    }
+    assert(book(STOCK + 1, 101, 1, 7) == T_SOLD_OUT && remaining == 0);
+    puts("full route and seat order PASS");
+}
+
+static void test_segment_reuse(void)
+{
+    fresh();
+    for (unsigned i = 1; i <= STOCK; i++)
+        assert(book(i, 101, 1, 4) == T_OK);
+    for (unsigned i = STOCK + 1; i <= 2 * STOCK; i++)
+        assert(book(i, 101, 4, 7) == T_OK);
+    assert(book(2 * STOCK + 1, 101, 1, 7) == T_SOLD_OUT);
+    puts("segment reuse PASS");
+}
+
+static void test_overlap_cancellation_direction_duplicate(void)
+{
+    fresh();
+    assert(book(1, 101, 1, 4) == T_OK && seat.seat == 'A');
+    unsigned first = id;
+    assert(book(2, 101, 3, 5) == T_OK && seat.seat == 'B');
+    assert(book(1, 101, 4, 7) == T_ALREADY_BOOKED);
+    assert(book(1, 103, 1, 7) == T_OK);
+    assert(ticket_cancel(99, first, &remaining) == T_NOT_OWNER);
+    assert(ticket_cancel(1, first, &remaining) == T_OK && remaining == STOCK - 1);
+    assert(ticket_cancel(1, first, &remaining) == T_NOT_OWNER);
+    assert(book(3, 101, 1, 4) == T_OK && seat.seat == 'A');
+    assert(book(4, 102, 7, 1) == T_OK);
+    assert(book(5, 101, 7, 1) == T_INVALID_ROUTE);
+    puts("overlap cancellation direction duplicate PASS");
+}
+
+static void test_order_history(void)
+{
+    for (unsigned i = 0; i < TICKET_ORDER_MAX + 1; i++) {
+        assert(book(1, 101, 1, 7) == T_OK);
+        assert(ticket_cancel(1, id, &remaining) == T_OK && remaining == STOCK);
+    }
+    TicketOrder orders[TICKET_ORDER_MAX];
+    uint32_t count;
+    assert(ticket_order(1, 0, orders, TICKET_ORDER_MAX, &count) == T_OK &&
+           count == TICKET_ORDER_MAX && orders[0].order_id == TICKET_ORDER_MAX + 1);
+}
+
+static void test_date_and_class_validation(void)
+{
+    assert(ticket_query(20261225, 101, 1, 7, 1, &remaining) == T_NOT_FOUND);
+    assert(ticket_query(D, 101, 1, 7, 2, &remaining) == T_NOT_SUPPORTED);
+    assert(ticket_book(1, D, 101, 1, 7, 1, 2, 0, &id, &seat, &remaining) == T_NOT_SUPPORTED);
+    assert(ticket_query(0, 101, 1, 7, 1, &remaining) == T_BAD_REQUEST);
+}
+
+static void test_timetable(void)
+{
+    TicketTrain trains[17];
+    uint32_t count;
+    assert(ticket_trains(0, 1, 7, trains, 17, &count) == T_OK &&
+           count == 17 && trains[0].departure == 360 &&
+           trains[0].arrival == 540 && trains[16].arrival == 1500);
+    assert(ticket_trains(0, 7, 1, trains, 17, &count) == T_OK && trains[0].train_id == 102);
+}
+
+static void test_calendar_and_default_class(void)
+{
+    assert(!ticket_date_valid(20261332) && ticket_date_valid(20240229) &&
+           !ticket_date_valid(20230229));
+    assert(ticket_book(7, D, 101, 1, 7, 0, 1, 0, &id, &seat, &remaining) == T_OK);
+}
+
+static void test_lock_timeout(void)
+{
+    assert(tx_lock() == 0);
+    assert(ticket_query(D, 101, 1, 7, 1, &remaining) == T_BUSY);
+    tx_unlock();
+}
+
+static void test_history_dates_timetable_unsupported(void)
+{
+    fresh();
+    test_order_history();
+    test_date_and_class_validation();
+    test_timetable();
+    test_calendar_and_default_class();
+    test_lock_timeout();
+    puts("history dates timetable unsupported PASS");
+}
+
+/* EOF on the gate releases all child processes to compete for seats. */
+static void booking_child(unsigned index, int gate[2])
+{
+    close(gate[1]);
+    char c;
+    assert(read(gate[0], &c, 1) == 0);
+    close(gate[0]);
+    for (unsigned j = index; j < 2 * STOCK; j += WORKER_COUNT) {
+        TicketStatus status;
+        do {
+            status = book(j + 1, 101, j < STOCK ? 1 : 4, j < STOCK ? 4 : 7);
+        } while (status == T_BUSY);
+        assert(status == T_OK);
+    }
+    _exit(0);
+}
+
+static void test_concurrent_booking_and_journal(void)
+{
+    fresh();
+    pid_t writer = writer_start("orders.log");
+    assert(writer > 0);
+    int gate[2];
+    assert(pipe(gate) == 0);
+    pid_t children[WORKER_COUNT];
+    for (unsigned i = 0; i < WORKER_COUNT; i++) {
+        children[i] = fork();
+        assert(children[i] >= 0);
+        if (children[i] == 0)
+            booking_child(i, gate);
+    }
+    close(gate[0]);
+    close(gate[1]);
+    for (unsigned i = 0; i < WORKER_COUNT; i++) {
+        int status;
+        assert(waitpid(children[i], &status, 0) == children[i] &&
+               WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    assert(shared->count == 2 * STOCK);
+    for (unsigned leg = 1; leg <= 6; leg++) {
+        assert(ticket_query(D, 101, leg, leg + 1, 1, &remaining) == T_OK && remaining == 0);
+    }
+    assert(book(2 * STOCK + 1, 101, 1, 7) == T_SOLD_OUT);
+    assert(writer_stop(writer) == 0);
+    ipc_cleanup();
+    puts("concurrent segment booking PASS");
+}
+
+int main(void)
+{
+    test_full_route_and_seat_order();
+    test_segment_reuse();
+    test_overlap_cancellation_direction_duplicate();
+    test_history_dates_timetable_unsupported();
+    test_concurrent_booking_and_journal();
+    return 0;
+}
