@@ -11,8 +11,68 @@ enum {
  ORDER_WIRE_MAX = (CTP_MAX_BODY - 2 - ORDER_COUNT_BYTES) / ORDER_ENTRY_BYTES,
  ORDER_CAPACITY = TICKET_ORDER_MAX < ORDER_WIRE_MAX ? TICKET_ORDER_MAX : ORDER_WIRE_MAX
 };
-int b_dispatch(BConn *c,const ctp_packet_t *p){
+/* The current C service owns only event inventory. Never pass rail IDs to it. */
+static int rail_request(BConn *c, const ctp_packet_t *p, uint32_t sale_date)
+{
+ const ctp_header_t *h = &p->hdr;
+ uint32_t date = 0, train = 0;
+ uint8_t from = 0, to = 0, cls = 0, qty = 1;
+ ctp_status_t st;
+ switch (h->opcode) {
+ case CTP_OP_TRAINS: {
+  ctp_trains_req_t r;
+  st = ctp_decode_trains_req(p->body, h->length, &r);
+  if (st != CTP_ST_OK) goto malformed;
+  date = r.date ? r.date : sale_date;
+  from = r.from; to = r.to;
+  break;
+ }
+ case CTP_OP_QUERY: {
+  ctp_query_req_t r;
+  st = ctp_decode_query_req(p->body, h->length, &r);
+  if (st != CTP_ST_OK) goto malformed;
+  date = r.date; train = r.train_id; from = r.from; to = r.to; cls = r.cls;
+  break;
+ }
+ case CTP_OP_BOOK: {
+  ctp_book_req_t r;
+  st = ctp_decode_book_req(p->body, h->length, &r);
+  if (st != CTP_ST_OK) goto malformed;
+  date = r.date; train = r.train_id; from = r.from; to = r.to; cls = r.cls; qty = r.qty;
+  break;
+ }
+ case CTP_OP_ORDER: case CTP_OP_CANCEL: {
+  uint32_t value;
+  if (ctp_decode_u32_body(p->body, h->length, &value) < 0) goto malformed;
+  if (h->opcode == CTP_OP_ORDER) date = value;
+  break;
+ }
+ default: goto malformed;
+ }
+ st = session_authorize(&c->session, h->opcode);
+ if (st != CTP_ST_OK) return connbuf_tx_error(&c->cb.tx, h->request_id, st);
+ int route = h->opcode == CTP_OP_TRAINS || h->opcode == CTP_OP_QUERY || h->opcode == CTP_OP_BOOK;
+ int has_train = h->opcode == CTP_OP_QUERY || h->opcode == CTP_OP_BOOK;
+ if (date && date != sale_date) st = CTP_ST_NOT_FOUND;
+ else if (route && (!ctp_station_valid(from) || !ctp_station_valid(to) || from == to)) st = CTP_ST_INVALID_ROUTE;
+ else if (has_train && (train < 101 || train > 134)) st = CTP_ST_NOT_FOUND;
+ else if (has_train && !ctp_route_matches_train(train, from, to)) st = CTP_ST_INVALID_ROUTE;
+ else if (cls == CTP_CLASS_BUSINESS || qty > 1) st = CTP_ST_NOT_SUPPORTED;
+ else {
+  /* Replace this response when C publishes the seat and timetable API. */
+  st = CTP_ST_NOT_SUPPORTED;
+ }
+ return connbuf_tx_response(&c->cb.tx, h->request_id, st, NULL, 0);
+malformed:
+ return connbuf_tx_error(&c->cb.tx, h->request_id, CTP_ST_BAD_REQUEST);
+}
+
+int b_dispatch(BConn *c,const ctp_packet_t *p,uint32_t sale_date){
  const ctp_header_t *h=&p->hdr;connbuf_tx_t *tx=&c->cb.tx;uint8_t pl[CTP_MAX_BODY-2];size_t len=0;uint32_t v=0,id=0,remaining=0,total=0;
+ if ((h->opcode==CTP_OP_HEARTBEAT || h->opcode==CTP_OP_LOGOUT) && h->length!=0)
+  return connbuf_tx_error(tx,h->request_id,CTP_ST_BAD_REQUEST);
+ if (sale_date && h->opcode!=CTP_OP_LOGIN && h->opcode!=CTP_OP_HEARTBEAT && h->opcode!=CTP_OP_LOGOUT)
+  return rail_request(c,p,sale_date);
  ctp_status_t st=session_authorize(&c->session,h->opcode);TicketStatus ts;
  if(st!=CTP_ST_OK)return connbuf_tx_error(tx,h->request_id,st);
  switch(h->opcode){
@@ -21,7 +81,6 @@ int b_dispatch(BConn *c,const ctp_packet_t *p){
   if(st==CTP_ST_BAD_REQUEST)return connbuf_tx_error(tx,h->request_id,st);
   if(st==CTP_ST_OK){ctp_put_u32(pl,c->session.user_id);len=4;}break;
  case CTP_OP_HEARTBEAT:case CTP_OP_LOGOUT:
-  if(h->length!=0)return connbuf_tx_error(tx,h->request_id,CTP_ST_BAD_REQUEST);
   if(h->opcode==CTP_OP_LOGOUT)session_logout(&c->session);
   break;
  case CTP_OP_QUERY:case CTP_OP_BOOK:case CTP_OP_CANCEL:case CTP_OP_ORDER:

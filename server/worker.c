@@ -14,7 +14,7 @@
 #define FIRST_CONN 2u
 #define EVENTS 64
 
-typedef struct {int ep,listener,sfd,count,registered,draining;uint64_t deadline;BConn *c;} Worker;
+typedef struct {int ep,listener,sfd,count,registered,draining;uint32_t sale_date;uint64_t deadline;BConn *c;} Worker;
 static int listener_set(Worker *w,int enable){if(enable==w->registered)return 0;struct epoll_event ev={.events=EPOLLIN|EPOLLEXCLUSIVE,.data.u32=LISTENER};if(epoll_ctl(w->ep,enable?EPOLL_CTL_ADD:EPOLL_CTL_DEL,w->listener,enable?&ev:NULL)<0)return -1;w->registered=enable;return 0;}
 static void close_conn(Worker *w,unsigned i,const char *why){BConn *c=&w->c[i];if(c->fd<0)return;log_debug(0,"close fd=%d %s",c->fd,why);epoll_ctl(w->ep,EPOLL_CTL_DEL,c->fd,NULL);close(c->fd);c->fd=-1;w->count--;if(!w->draining&&!w->registered&&listener_set(w,1)<0){log_error(0,"listener rearm failed");w->draining=1;w->deadline=nu_now_ms();}}
 static int update(Worker *w,unsigned i){BConn *c=&w->c[i];unsigned events=EPOLLRDHUP;if(!c->closing&&!w->draining)events|=EPOLLIN;if(connbuf_tx_pending(&c->cb.tx))events|=EPOLLOUT;if(events==c->registered_events)return 0;struct epoll_event ev={.events=events,.data.u32=i+FIRST_CONN};if(epoll_ctl(w->ep,EPOLL_CTL_MOD,c->fd,&ev)<0)return -1;c->registered_events=events;return 0;}
@@ -24,7 +24,7 @@ static void readable(Worker *w,unsigned i){BConn *c=&w->c[i];/* Budget limits on
   size_t nr=0;cb_io_t io=connbuf_rx_read(&c->cb.rx,c->fd,&nr);if(nr)c->last_ms=nu_now_ms();
   if(io==CB_IO_ERROR){close_conn(w,i,"recv error");return;}
   for(;;){ctp_packet_t p={0};ctp_status_t st=CTP_ST_OK;cb_rx_t r=connbuf_rx_next(&c->cb.rx,&p,&st);if(r==CB_RX_NEED_MORE)break;
-   int rc=r==CB_RX_PACKET?b_dispatch(c,&p):connbuf_tx_error(&c->cb.tx,p.hdr.request_id,st);
+   int rc=r==CB_RX_PACKET?b_dispatch(c,&p,w->sale_date):connbuf_tx_error(&c->cb.tx,p.hdr.request_id,st);
    if(rc<0){close_conn(w,i,"TX buffer full");return;}
    if(r==CB_RX_FATAL){c->closing=1;break;}
   }
@@ -45,7 +45,7 @@ static void accept_new(Worker *w){/* One bounded accept batch reduces worker mon
 static void drain(Worker *w){if(w->draining)return;w->draining=1;w->deadline=nu_now_ms()+B_DRAIN_MS;(void)listener_set(w,0);for(unsigned i=0;i<B_MAX_CONN;i++)if(w->c[i].fd>=0){w->c[i].closing=1;(void)flush(w,i);}}
 int b_worker(int listener,const BConfig *cfg,int index,int admin_fd){
  char role[32];snprintf(role,sizeof role,"worker-%d",index);log_set_role(role);
- Worker w={.ep=-1,.listener=listener,.sfd=-1};int rc=1;w.c=calloc(B_MAX_CONN,sizeof *w.c);if(!w.c)goto out;for(unsigned i=0;i<B_MAX_CONN;i++)w.c[i].fd=-1;
+ Worker w={.sale_date=cfg->sale_date,.ep=-1,.listener=listener,.sfd=-1};int rc=1;w.c=calloc(B_MAX_CONN,sizeof *w.c);if(!w.c)goto out;for(unsigned i=0;i<B_MAX_CONN;i++)w.c[i].fd=-1;
  sigset_t mask;sigemptyset(&mask);sigaddset(&mask,SIGINT);sigaddset(&mask,SIGTERM);if(sigprocmask(SIG_BLOCK,&mask,NULL)<0)goto out;
  w.sfd=signalfd(-1,&mask,SFD_NONBLOCK|SFD_CLOEXEC);w.ep=epoll_create1(EPOLL_CLOEXEC);if(w.sfd<0||w.ep<0)goto out;
  struct epoll_event se={.events=EPOLLIN,.data.u32=SIGNAL_FD};if(epoll_ctl(w.ep,EPOLL_CTL_ADD,w.sfd,&se)<0||listener_set(&w,1)<0)goto out;

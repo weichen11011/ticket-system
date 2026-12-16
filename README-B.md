@@ -2,6 +2,12 @@
 
 本目錄是 **B 的 overlay**，不包含 A/C/D 原始碼，也不覆蓋根目錄 Makefile。以 GitHub `weichen11011/ticket-system` main 上讀到的 D 公開標頭、`docs/protocol.md`、Makefile，以及使用者提供的 `ticket-c.zip` 真實 API 為基礎。不要把本資料夾當成獨立完整專案。
 
+## CTP v2 高鐵介面進度
+
+正常啟動仍提供現有單一活動訂票。加上 `-r` 可測試高鐵請求，預設販售日為 20261224，也可用 `-d YYYYMMDD` 指定日期，例如 `build/server -d 20261231 -m /tmp/ticket-rail-admin`。管理工具的 status 會顯示販售日和連線資訊。
+
+高鐵模式先驗證封包格式，再檢查登入、販售日、站號、車次及方向。C 的分段庫存與座位 API 尚未整合，因此通過上述檢查的票務請求暫回 NOT_SUPPORTED。管理工具不會將舊活動庫存當作高鐵餘位。整合 C 後才切換預設服務並驗收分段訂票。
+
 ## 1. 檔案
 - `include/server_b.h`：B 自己的設定、連線結構及介面。
 - `server/server.c`：main、命令列參數、TCP listener。

@@ -28,8 +28,10 @@ def read_workers(directory, workers):
     return clients, pending
 
 
-def print_status(stock, clients, workers):
-    if stock:
+def print_status(stock, clients, workers, sale_date):
+    if sale_date:
+        print(f"高鐵販售日 {sale_date}  車次與區段庫存尚未接通")
+    elif stock:
         total, remaining = map(int, stock)
         print(
             f"活動 #1  總票數 {total}  剩餘 {remaining}  有效訂單 {total - remaining}"
@@ -88,19 +90,25 @@ def main():
         parser.exit(1, f"無法讀取 server 快照：{error}\n")
 
     workers, orders, stock = [], [], None
+    sale_date = None
     for line in lines:
         kind, *fields = line.split("\t")
         if kind == "worker":
             workers.append(fields)
+        elif kind == "rail":
+            sale_date, = fields
         elif kind == "order":
             orders.append(fields)
         elif kind == "stock":
             stock = fields
     if args.command == "orders":
+        if sale_date:
+            print(f"高鐵販售日 {sale_date}  座位訂單尚未接通")
+            return 1
         return print_orders(stock, orders)
     clients, pending = read_workers(args.directory, workers)
     if args.command == "status":
-        print_status(stock, clients, workers)
+        print_status(stock, clients, workers, sale_date)
     else:
         print_clients(clients)
     if pending:
