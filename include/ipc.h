@@ -4,14 +4,16 @@
 #include <mqueue.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include "ticket.h"
 #define CAP 4096
 #define STOCK 50
-typedef struct { uint32_t id, account; int active; } Order;
-typedef struct { unsigned id, account; int cancel; } Event;
-typedef struct { sem_t lock; unsigned remaining, count, event_count; Order orders[CAP]; Event events[2*CAP]; } Shared;
+typedef struct { TicketOrder ticket; uint32_t account; uint8_t seat_index,legs; } Order;
+typedef struct { unsigned id,account; int cancel; TicketOrder ticket; } Event;
+typedef struct { sem_t lock; uint32_t date; uint8_t seats[34][50]; unsigned count,event_count; Order orders[CAP]; Event events[2*CAP]; } Shared;
 extern Shared *shared;
 extern mqd_t queue;
 int ipc_init(void);
+int ipc_init_date(uint32_t date);
 void ipc_cleanup(void);
 int tx_lock(void);
 void tx_unlock(void);
