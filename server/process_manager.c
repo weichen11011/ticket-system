@@ -34,7 +34,7 @@ int b_master(int listener,const BConfig *cfg){
  while(!stop){
   if(admin_fd>=0){
    uint64_t now=nu_now_ms();
-   if(!last_admin||now-last_admin>=1000){b_admin_server(admin_fd,workers,cfg->workers);last_admin=now;}
+   if(!last_admin||now-last_admin>=1000){b_admin_server(admin_fd,workers,cfg->workers,cfg->sale_date);last_admin=now;}
   }
   struct pollfd f={.fd=sfd,.events=POLLIN};int r=poll(&f,1,admin_fd>=0?1000:-1);if(r<0){if(errno==EINTR)continue;rc=1;break;}
   if(f.revents&(POLLERR|POLLHUP|POLLNVAL)){rc=1;break;}

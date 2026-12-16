@@ -15,6 +15,55 @@ def eventually(fn, seconds=5):
         time.sleep(.05)
     raise AssertionError('condition timeout')
 
+def check_rail(exe, port, directory, options, date):
+    from test_protocol import book_body, query_body, trains_body
+    admin = Path(directory) / 'rail-admin'
+    with tempfile.TemporaryFile(mode='w+') as log:
+        proc = subprocess.Popen([exe, '-p', str(port), '-w', '2', '-m', str(admin),
+                                 '-o', str(Path(directory) / 'rail.log'), *options],
+                                stdout=log, stderr=log)
+        try:
+            eventually(lambda: (admin / 'server.tsv').exists())
+            peer = Conn('127.0.0.1', port)
+            try:
+                def check(op, body, status, reply):
+                    got, st, _ = peer.call(OP[op], 42, body)
+                    assert (got, st) == (OP[reply], ST[status]), (op, got, st)
+                check('QUERY', u32(1), 'BAD_REQUEST', 'ERROR')
+                check('BOOK', book_body(0, 101, 1, 7), 'BAD_REQUEST', 'ERROR')
+                check('TRAINS', trains_body(0, 1, 7), 'AUTH_REQUIRED', 'ERROR')
+                check('LOGIN', login_body('user0001', 'pass0001'), 'OK', 'RESPONSE')
+                check('QUERY', query_body(0, 101, 1, 7), 'BAD_REQUEST', 'ERROR')
+                check('BOOK', book_body(date, 101, 1, 7, qty=0), 'BAD_REQUEST', 'ERROR')
+                check('TRAINS', trains_body(date + 1, 0, 0), 'NOT_FOUND', 'RESPONSE')
+                check('TRAINS', trains_body(0, 0, 7), 'INVALID_ROUTE', 'RESPONSE')
+                check('QUERY', query_body(date, 0, 1, 7), 'NOT_FOUND', 'RESPONSE')
+                check('BOOK', book_body(date, 101, 7, 1, cls=2), 'INVALID_ROUTE', 'RESPONSE')
+                check('BOOK', book_body(date, 101, 1, 7, qty=2), 'NOT_SUPPORTED', 'RESPONSE')
+                check('QUERY', query_body(date, 101, 1, 7, cls=2), 'NOT_SUPPORTED', 'RESPONSE')
+                # Until C exposes real rail inventory, valid requests cannot use event stock.
+                for op, body in [('TRAINS', trains_body(0, 1, 7)),
+                                 ('QUERY', query_body(date, 102, 7, 1)),
+                                 ('BOOK', book_body(date, 101, 1, 7)),
+                                 ('CANCEL', u32(1))]:
+                    check(op, body, 'NOT_SUPPORTED', 'RESPONSE')
+                # ORDER filters history by date independently of the current sale date.
+                for order_date in (0, date, date - 1):
+                    check('ORDER', u32(order_date), 'NOT_SUPPORTED', 'RESPONSE')
+                cli = ['python3', 'tools/ticket-admin.py', '--directory', str(admin)]
+                snapshot = subprocess.check_output([*cli, 'status'], text=True)
+                assert str(date) in snapshot and '活動 #1' not in snapshot
+                peer.send(packet(OP['HEARTBEAT'], 43, version=1))
+                assert peer.recv_packet()[:3] == (OP['ERROR'], 43, ST['BAD_VERSION'])
+                assert peer.is_closed()
+            finally:
+                peer.close()
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=12)
+        assert proc.returncode == 0
+    print('PASS rail validation, date, admin snapshot, backend boundary and v1 close', date)
+
 def main():
     ap=argparse.ArgumentParser(); ap.add_argument('--server',default='build/server'); ap.add_argument('--clients',type=int,default=1000, help='正式驗收預設 1000；可用 100 除錯'); a=ap.parse_args()
     if not 1 <= a.clients <= 1000: ap.error("--clients must be 1..1000")
@@ -24,6 +73,11 @@ def main():
     exe=str(Path(a.server).resolve()); h='127.0.0.1'; port=0
     with socket.socket() as s: s.bind((h,0)); port=s.getsockname()[1]
     with tempfile.TemporaryDirectory() as d:
+        for invalid in ('20261332', '20260229', '+0261224', '2026122'):
+            result = subprocess.run([exe, '-d', invalid], capture_output=True, timeout=3)
+            assert result.returncode == 2 and b'usage:' in result.stderr
+        check_rail(exe, port, d, ['-r'], 20261224)
+        check_rail(exe, port, d, ['-d', '20261231'], 20261231)
         log=Path(d)/'server.log'
         with log.open('w') as out:
             p=subprocess.Popen([exe,'-p',str(port),'-w','8','-t','1000','-i','60000','-o',str(Path(d)/'orders.log')],stdout=out,stderr=out,start_new_session=True)

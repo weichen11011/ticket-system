@@ -62,12 +62,12 @@ void b_admin_close(int fd, const char *directory, int workers)
     rmdir(directory);
 }
 
-void b_admin_server(int fd, const pid_t *workers, int count)
+void b_admin_server(int fd, const pid_t *workers, int count, uint32_t sale_date)
 {
     unsigned remaining = 0, rows = 0;
     Order orders[ADMIN_ORDER_LIMIT];
     /* Keep administrative reads off the transaction wait path. */
-    int available = sem_trywait(&shared->lock) == 0;
+    int available = !sale_date && sem_trywait(&shared->lock) == 0;
     if (available) {
         remaining = shared->remaining;
         for (unsigned i = shared->count; i > 0 && rows < ADMIN_ORDER_LIMIT; i--)
@@ -80,6 +80,7 @@ void b_admin_server(int fd, const pid_t *workers, int count)
     if (!file) return;
     for (int i = 0; i < count; i++)
         fprintf(file, "worker\t%d\t%ld\n", i + 1, (long)workers[i]);
+    if (sale_date) fprintf(file, "rail\t%" PRIu32 "\n", sale_date);
     if (available) {
         fprintf(file, "stock\t%u\t%u\n", (unsigned)STOCK, remaining);
         for (unsigned i = 0; i < rows; i++)
