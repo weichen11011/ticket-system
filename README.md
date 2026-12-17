@@ -1,11 +1,42 @@
-# ticket-system — 高併發搶票系統
+# ticket-system — 高併發高鐵訂票系統
 
-以單場活動 50 張票為示範：100 個帳號各自建立 TCP 連線並登入，再同時送出購票請求，
-預期 50 筆成功、50 筆售罄、剩 0 張。
+以 C 語言在 Linux 上實作的多行程訂票伺服器，模擬台北到高雄的高鐵訂票：7 個車站、南北各 17 班共 34 班車、
+每班 50 席，同一個座位可以分段賣給不重疊的路段。上千個帳號同時連線搶同一班車時，不會超賣也不會重複配位。
 
-- **Server**：Master + Prefork Worker，每個 Worker 用 epoll 管理多條非阻塞連線
-- **IPC**：POSIX Shared Memory + Semaphore 存票務狀態，POSIX Message Queue 負責訂單落地
-- **協定**：自訂 CTP（16 bytes Header + 最多 4 KiB Body），規格見 [docs/protocol.md](docs/protocol.md)
+- **Server**：Master + Prefork Worker，每個 Worker 用 epoll 管理最多 256 條非阻塞連線，最多 64 個 Worker
+- **IPC**：POSIX Shared Memory + Semaphore 存放座位與訂單，POSIX Message Queue 通知 Order Writer 寫入訂單日誌
+- **協定**：自訂 CTP v2（16 bytes Header + 最多 4 KiB Body、CRC32），規格見 [docs/protocol.md](docs/protocol.md)
+- **用戶端**：互動式 CLI、GTK 3 桌面版、pthread 壓測器，都支援心跳與斷線自動重連
+
+實測結果：1,000 條連線同時搶 50 席，剛好 50 筆成功、950 筆售罄；單一 Server 最多可同時維持 **16,384 條**已登入連線
+（見[測試結果與效能](#測試結果與效能)）。
+
+## 系統架構
+
+```
+┌──────────────────────────┐                  ┌────────────────────────────────────┐
+│ Client（A）              │   CTP v2 / TCP   │ Server（B）                        │
+│ CLI / GUI / stress_test  │ ───────────────► │ Master：signalfd、fork、重生       │
+└──────────────────────────┘                  │ Worker × N：epoll，各 256 條連線   │
+                                              │ libnetutil（D）：組包、CRC、登入   │
+                                              └──────────────────┬─────────────────┘
+                                                                 │ ticket_*()
+                                              ┌──────────────────▼─────────────────┐
+                                              │ Shared Memory（C）                 │
+                                              │ 座位遮罩、訂單表、Journal          │
+                                              │ Semaphore：等 20 ms → BUSY         │
+                                              └──────────────────┬─────────────────┘
+                                                                 │ Message Queue
+                                              ┌──────────────────▼─────────────────┐
+                                              │ Order Writer（C）→ orders.log      │
+                                              └────────────────────────────────────┘
+```
+
+1. Master 在 fork 前建好 listen socket（127.0.0.1:9000）和共享記憶體，再啟動 Order Writer 與 N 個 Worker。
+2. 每個 Worker 用 epoll 接收連線（`EPOLLEXCLUSIVE`，新連線只叫醒一個 Worker），以 D 的 connbuf 從位元組流切出完整封包。
+3. dispatch 依序檢查 Body 格式（`BAD_REQUEST`）、登入狀態（`AUTH_REQUIRED`），再呼叫 C 的票務函式。
+4. 票務函式在 Semaphore 保護下完成「找座位、建訂單、標記區段」，放鎖後通知 Message Queue。
+5. Order Writer 從共享記憶體的 Journal 依序把 BOOK / CANCEL 寫入 `orders.log`，檔案 I/O 不會拖慢 Worker。
 
 ## 環境
 
@@ -19,17 +50,33 @@ GTK 版 Client 另外需要 GTK 3（`sudo apt install libgtk-3-dev`）。沒有�
 make          # 編譯 build/libnetutil.so、server、client、stress_test；偵測到 GTK 3 時也編 gui
 make lib      # 只編譯 libnetutil.so
 make gui      # 只編譯 GTK 版 Client；沒有 GTK 3 時報錯並提示安裝
-make test     # 執行全部驗收測試
+make test     # 執行全部驗收測試（見下表）
 make clean
 ```
 
 執行檔與 `libnetutil.so` 都放在 `build/`，以 rpath 互相找到，不需要設 `LD_LIBRARY_PATH`。
 
-要用 sanitizer 檢查記憶體錯誤：
+`make test` 依序執行：
+
+| 測試 | 內容 |
+|---|---|
+| `build/test_protocol` | C 單元測試：編解碼、CRC、半包、連續封包、送出緩衝、登入（219 項） |
+| `tests/test_protocol.py` | Python 獨立實作的協定黑箱測試，打 `mock_server`（27 項） |
+| `tests/test_race_condition.py` | 執行 `build/demo`：C 的票務規則、分段座位、訂單位置重複利用、多行程競爭與訂單日誌 |
+| `tests/test_concurrency.py` | 壓測器與 CLI 驗收：搶票、分段販售、斷線重連、乘車日（32 項） |
+| `tests/test_reliability.py` | 真 Server 驗收：1,000 條登入連線、半包逾時、Worker 重生、正常關機與 IPC 清理 |
+
+要用 sanitizer 檢查記憶體錯誤，先完整編一份 ASan / UBSan 版，再把它的 Server 交給整合測試：
 
 ```bash
+make BUILD=build-asan CFLAGS='-O1 -g -fsanitize=address,undefined' LDLIBS='-fsanitize=address,undefined'
 make BUILD=build-asan CFLAGS='-O1 -g -fsanitize=address,undefined' LDLIBS='-fsanitize=address,undefined' test
+python3 tests/test_concurrency.py --server build-asan/server --clients 100
+python3 tests/test_reliability.py --server build-asan/server --clients 100
 ```
+
+第二行的 `test` 只會用 ASan 版跑 C 單元測試、`mock_server` 和 `demo`；Python 整合測試預設用 `build/server`，
+所以要用 `--server` 指定 ASan 版 Server 才會檢查到它。
 
 ## 執行
 
@@ -42,8 +89,6 @@ make BUILD=build-asan CFLAGS='-O1 -g -fsanitize=address,undefined' LDLIBS='-fsan
 ./build/stress_test -p 9000 -n 100      # 100 條連線同時搶 101 車次全程票
 ```
 
-Server 的完整參數、唯讀管理指令（`tools/ticket-admin.py`）和 1,000 連線驗收步驟見 [README-B.md](README-B.md)。
-
 整合驗收（自動啟動 Server、跑壓測與 Client 檢查，結束後關閉）：
 
 ```bash
@@ -51,12 +96,41 @@ python3 tests/test_concurrency.py --server build/server --clients 1000
 python3 tests/test_reliability.py --server build/server --clients 1000   # 需要 ulimit -n 4096
 ```
 
+## 測試結果與效能
+
+以下數字在 WSL2 Ubuntu（16 核、16 GB）上測得，Client 與 Server 在同一台機器，走 loopback。
+
+| 項目 | 結果 |
+|---|---|
+| `make test`、ASan / UBSan 版整合測試 | 全部通過，沒有記憶體錯誤或洩漏 |
+| 協定測試直連真 Server | 26 / 26 |
+| 1,000 條連線同時 BOOK 同一班車全程票 | 50 OK、950 SOLD_OUT、剩 0 席；p50 0.07 ms、p99 0.66 ms |
+| 2,000 條連線（帳號上限）同時 BOOK | 50 OK、1,950 SOLD_OUT；p50 0.07 ms、p99 0.42 ms，約 3.2 萬次回應 / 秒 |
+| 2,000 條連線各送 10 次 QUERY | 20,000 次全部成功，約 23 萬次回應 / 秒，p99 2.1 ms |
+| 同一帳號 BOOK + CANCEL 20,000 次 | 全部成功，`orders.log` 40,000 行一筆不漏 |
+
+### 最高連線數
+
+每個 Worker 最多 256 條連線（`B_MAX_CONN`），Worker 最多 64 個（`B_MAX_WORKERS`），所以單一 Server 最多
+**64 × 256 = 16,384 條**連線；預設 `-w 8` 是 2,048 條。另外寫測試程式讓每條連線都 LOGIN、每 4 秒送一次 HEARTBEAT 實測：
+
+| Worker 數 | 開啟連線 | 成功登入並維持 12 秒 | Server 記憶體 |
+|---|---|---|---|
+| 8 | 2,048 | 2,048 | 33 MB |
+| 8 | 2,100 | 2,048（多的 52 條在 backlog 等待） | 32 MB |
+| 64 | 16,384 | 16,384 | 243 MB |
+| 64 | 16,500 | 16,384（多的 116 條在 backlog 等待） | 242 MB |
+
+- 16,384 條連線同時搶同一班車：0.15 秒內全部回應，50 OK，沒有超賣。
+- 超過上限的連線不會被拒絕，也不回 BUSY，而是留在 listen backlog（2,048）裡等待，有空位才被接受；已連上的連線不受影響。
+- 測試帳號只有 2,000 個，但同一帳號可以在多條連線同時登入，所以 16,384 條都能登入。`stress_test` 一條連線用一個帳號，最多測到 2,000 條。
+
 ## 分工
 
 | 成員 | 負責 | 目錄 |
 |---|---|---|
 | A | 用戶端 CLI、GTK 版 Client、壓測器、延遲與吞吐量、心跳與自動重連 | `client/` |
-| B | Master / Worker、epoll 事件迴圈、逾時掃描、重生與關機（說明見 [README-B.md](README-B.md)） | `server/` |
+| B | Master / Worker、epoll 事件迴圈、逾時掃描、重生與關機、管理快照 | `server/`、`tools/` |
 | C | 共享記憶體、Semaphore、票務規則、Message Queue 與 Order Writer | `service/` |
 | D | CTP 協定、CRC32、收發緩衝狀態機、Login 與 Session、Socket 封裝、日誌、Makefile | `lib/`、`include/` |
 
@@ -90,8 +164,15 @@ python3 tests/test_reliability.py --server build/server --clients 1000   # 需�
 | `logout`、`hb`、`reconnect` | 登出、立刻送一次心跳、手動重連 |
 | `sleep <seconds>`、`quit` | 等待（心跳照常，測試用）、離開 |
 
-GUI：`./build/gui [-h host] [-p port] [-u user] [-w password]`。選起訖站（⇄ 切換南下、北上）後列出班次，
-選一班按「Book selected train」或直接雙擊訂票；「Live update」每秒更新剩餘座位，不會打斷捲動和選取。
+### GUI
+
+```bash
+./build/gui [-h host] [-p port] [-u user] [-w password]
+```
+
+帳號預填 `user0001` / `pass0001`，按 Log in 登入。選起訖站（⇄ 切換南下、北上）後列出班次的發車、到站與剩餘座位，
+選一班按「Book selected train」或直接雙擊訂票，訂到的車廂與座位顯示在「Your ticket」，「My orders」可以取消訂單。
+「Live update」每秒更新剩餘座位，不會打斷捲動和選取。
 
 ### 乘車日
 
@@ -103,7 +184,7 @@ BOOK 不會自動改到新日期重送，由使用者確認後再訂。
 
 CLI 與 GUI 用同一套規則：
 
-- 閒置時每 5 秒送一次 HEARTBEAT。
+- 閒置時每 5 秒送一次 HEARTBEAT（Server 閒置 15 秒會關閉連線）。
 - 斷線後依 1、2、4 秒間隔重連，重新登入後**先查 ORDER**；BOOK 絕不自動重送，避免重複購票。
 - 重連期間的請求失敗只會關閉連線，由重連迴圈接手，不會遞迴重連。
 - 從管線或一次貼上多行指令時，每一行都會立刻執行。
@@ -121,6 +202,41 @@ CLI 與 GUI 用同一套規則：
 - 所有執行緒先登入、在同步閘門等待，再同時送出 BOOK。任何一條登入失敗就中止這一輪，閘門不會卡住。
 - 每條執行緒 256 KB stack，並自動調高檔案描述元上限，可以開 1,000 條以上的連線。
 - `-m query` 只查詢不購票，用來量吞吐量；`-o` 把每個請求的延遲寫成 CSV。
+
+## Server 與程序管理（B）
+
+| 檔案 | 內容 |
+|---|---|
+| `server/server.c` | 命令列參數、建立 listen socket |
+| `server/process_manager.c` | Master：初始化 IPC、啟動 Order Writer 與 Worker、signalfd、重生與關機 |
+| `server/worker.c` | Worker：epoll 事件迴圈、接收連線、非阻塞收發、關機時送完回應再關閉 |
+| `server/timer.c` | 半包、閒置、寫入卡住三種逾時 |
+| `server/dispatch.c` | 解析請求、檢查登入、呼叫 C 的票務函式、轉換狀態碼並編碼回應 |
+| `server/admin.c`、`tools/ticket-admin.py` | 每秒發布唯讀快照；在另一個終端查看庫存、連線與訂單 |
+| `tests/test_reliability.py` | 真 Server 的可靠性驗收，`make test` 會執行 |
+
+```bash
+./build/server [-p port] [-w workers] [-t partial_ms] [-i idle_ms] [-s write_ms] [-b ip]
+               [-a accounts] [-o orders.log] [-m admin_dir] [-d YYYYMMDD] [-v]
+```
+
+| 參數 | 預設 | 說明 |
+|---|---|---|
+| `-p` | 9000 | 監聽埠 |
+| `-w` | 8 | Worker 數，1–64；每個 Worker 最多 256 條連線 |
+| `-t` / `-i` / `-s` | 3000 / 15000 / 5000 | 半包、閒置、寫入卡住的逾時（毫秒） |
+| `-b` | 127.0.0.1 | 監聽位址；CTP 是明文，跨電腦展示只在受控網路用 `0.0.0.0` |
+| `-d` | 20261224 | 販售日 |
+| `-o` | `orders.log` | 訂單日誌 |
+| `-m` | 不啟用 | 管理快照目錄（必須尚不存在），用 `tools/ticket-admin.py` 讀取 |
+
+- **連線分配**：listen socket 以 `EPOLLEXCLUSIVE` 註冊，每次最多 accept 16 條。Worker 滿 256 條時把 listen socket
+  移出自己的 epoll，讓其他 Worker 接；有空位再加回來。
+- **逾時**：`epoll_wait` 每 250 ms 醒來，每秒掃一次三種逾時，並在日誌印出 `active=N`。
+- **重生**：Worker 結束時，Master 先以 100 ms 探測共享鎖，確定鎖沒有卡在死掉的 Worker 手上，才重新 fork。
+- **關機**：收到 SIGINT 或 SIGTERM 後，Worker 送完手上的回應再關閉連線，Master 停止 Order Writer 並刪除共享記憶體與 Message Queue。
+
+管理快照的用法與各欄位說明見 [README-B.md](README-B.md)。
 
 ## 票務與 IPC 模組（C）
 
@@ -162,7 +278,7 @@ CLI 與 GUI 用同一套規則：
 時刻表依車次、行車方向及站號動態計算，
 跨日到站時間以超過 1440 分鐘表示。
 
-第一階段僅支援單一販售日期，由 Server Master 啟動時設定。
+目前僅支援單一販售日期，由 Server Master 啟動時設定（`-d`）。
 
 ### 分段座位庫存（Segment Bitmask）
 
@@ -215,6 +331,21 @@ Server 依序分配第一個符合條件的座位，
 - 商務車廂及一次購買多張票回傳 `NOT_SUPPORTED`。
 - Semaphore 等待逾時回傳 `BUSY`。
 
+### 訂單表與 Journal 容量
+
+| **項目** | **容量** | **說明** |
+| --- | --- | --- |
+| 訂單表 | 16,384 格（`ORDER_SLOTS`） | 用完一輪後重複利用已取消訂單的位置，最舊的紀錄先被覆蓋 |
+| Journal | 32,768 筆事件（`EVENT_RING`） | 環狀緩衝區，Order Writer 寫入後才可覆蓋 |
+
+每張有效訂單至少獨占一個「座位 × 區段」，所以同時有效的訂單最多 34 × 50 × 6 = 10,200 筆。
+訂單表大於這個數字（以 `_Static_assert` 檢查），因此一定找得到已取消的位置可以重複利用，
+有效訂單永遠不會被覆蓋，訂票與取消的次數沒有上限。
+
+- 訂單 ID 由獨立的序號遞增產生，不等於陣列位置；位置重複利用前，第 N 筆訂單就在第 N - 1 格，CANCEL 直接定位。
+- ORDER 與管理快照依訂單 ID 由新到舊挑選（`orders_newest()`），不受位置重複利用影響。
+- Order Writer 落後一整圈 Journal 時，BOOK 與 CANCEL 回傳 `BUSY`，不會覆蓋尚未寫入檔案的事件。
+
 ### 訂單落地
 
 成功的 BOOK 與 CANCEL 交易會在 Critical Section 內
@@ -255,6 +386,8 @@ Order Writer 負責記錄訂單事件。
 - 重複取消訂單不會造成座位重複釋放。
 - 非訂單所有者不得取消訂單。
 - 同一帳號重複訂票、取消 205 次後，仍可正常查詢歷史訂單。
+- 訂票、取消次數超過訂單表大小後仍可訂票，有效訂單不被覆蓋，ORDER 由新到舊。
+- Journal 滿載時 BOOK 與 CANCEL 回傳 `BUSY`，且不改變任何狀態。
 - 非販售日期回傳 `NOT_FOUND`。
 - 商務車廂及一次購買多張票回傳 `NOT_SUPPORTED`。
 - 101 車次 06:00 發車、09:00 到站。
@@ -268,7 +401,7 @@ Order Writer 負責記錄訂單事件。
 
 | **檔案** | **用途** |
 | --- | --- |
-| `tests/demo.c` | 票務功能、分段座位及多行程競爭測試 |
+| `tests/demo.c` | 票務功能、分段座位、訂單位置重複利用及多行程競爭測試 |
 | `tests/test_race_condition.py` | 自動化測試及交易紀錄完整性驗證 |
 
 ## libnetutil 模組（D）
@@ -281,12 +414,16 @@ Order Writer 負責記錄訂單事件。
 | `netutil.h` | listen / connect（含逾時）、完整收發、`ctp_call()`、單調時鐘 | A、B |
 | `logger.h` | 一行一筆、含角色、PID、Request ID 的日誌 | 全部 |
 
-`tests/mock_server.c` 是單行程的 epoll 參考伺服器，示範 connbuf 在事件迴圈中的接法，
-在 B、C 完成前也讓協定測試能跑在真實 TCP 上：
+協定規格（封包格式、各 OpCode 的 Body、狀態碼與錯誤檢查順序）見 [docs/protocol.md](docs/protocol.md)；
+`docs/ctp.lua` 是 Wireshark 解析器，用法見規格最後一節。
+
+`tests/mock_server.c` 是單行程的 epoll 參考伺服器，依同一份規格實作，示範 connbuf 在事件迴圈中的接法，
+也讓 `make test` 不必啟動正式 Server 就能驗證協定。`tests/test_protocol.py` 是另外用 Python 獨立實作的 CTP，
+可以打 mock，也可以打正式 Server：
 
 ```bash
 ./build/mock_server -p 9000 -v                # 另開終端
-python3 tests/test_protocol.py --port 9000    # 也可以打正式 Server
+python3 tests/test_protocol.py --port 9000    # 改成正式 Server 的埠也可以
 ```
 
 ## Git 流程
