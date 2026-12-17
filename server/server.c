@@ -1,5 +1,6 @@
 #include "server_b.h"
 #include "netutil.h"
+#include "ticket.h"
 #include "logger.h"
 #include <errno.h>
 #include <stdio.h>
@@ -9,7 +10,7 @@
 #include <unistd.h>
 static long number(const char *s,long lo,long hi){char *e;errno=0;long v=strtol(s,&e,10);return errno||!*s||*e||v<lo||v>hi?-1:v;}
 int main(int argc,char **argv){
- BConfig cfg={.ip="127.0.0.1",.orders="orders.log",.port=9000,.workers=8,.partial_ms=3000,.idle_ms=15000,.write_ms=5000};
+ BConfig cfg={.sale_date=TICKET_DEFAULT_DATE,.ip="127.0.0.1",.orders="orders.log",.port=9000,.workers=8,.partial_ms=3000,.idle_ms=15000,.write_ms=5000};
  int opt;long v;log_level_t level=LV_INFO;
  while((opt=getopt(argc,argv,"p:w:t:i:s:b:a:o:m:d:rvh"))!=-1){
   switch(opt){
@@ -20,7 +21,7 @@ int main(int argc,char **argv){
   case 's':v=number(optarg,1,3600000);if(v<0)goto usage;cfg.write_ms=(uint64_t)v;break;
   case 'b':cfg.ip=optarg;break;case 'a':cfg.accounts=optarg;break;case 'o':cfg.orders=optarg;break;
   case 'm':cfg.admin_dir=optarg;break;
-  case 'r':if(!cfg.sale_date)cfg.sale_date=20261224u;break;
+  case 'r':break; /* Rail service is now the default. */
   case 'd':
    if(strlen(optarg)!=8 || strspn(optarg,"0123456789")!=8)goto usage;
    cfg.sale_date=(uint32_t)strtoul(optarg,NULL,10);

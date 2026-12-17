@@ -19,7 +19,7 @@ int b_master(int listener,const BConfig *cfg){
  sigemptyset(&mask);sigaddset(&mask,SIGINT);sigaddset(&mask,SIGTERM);sigaddset(&mask,SIGCHLD);
  if(sigprocmask(SIG_BLOCK,&mask,NULL)<0)goto done;
  sfd=signalfd(-1,&mask,SFD_CLOEXEC|SFD_NONBLOCK);if(sfd<0)goto done;
- if(ipc_init()<0){log_error(0,"ipc_init failed errno=%d",errno);goto done;}ipc=1;
+ if(ipc_init_date(cfg->sale_date)<0){log_error(0,"ipc_init failed errno=%d",errno);goto done;}ipc=1;
  if(cfg->admin_dir){
   admin_fd=b_admin_open(cfg->admin_dir);
   if(admin_fd<0){log_error(0,"admin directory unavailable: %s (errno=%d)",cfg->admin_dir,errno);goto done;}
