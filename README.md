@@ -89,6 +89,9 @@ python3 tests/test_reliability.py --server build-asan/server --clients 100
 ./build/stress_test -p 9000 -n 100      # 100 條連線同時搶 101 車次全程票
 ```
 
+展示時可以用 `./demo.sh start` 一次啟動 Server 與 GUI，關掉 GUI 視窗時 Server 會正常關機並清理 IPC；
+`./demo.sh stop` 從另一個終端關閉兩者。訂單日誌寫到 `build/demo-orders.log`。
+
 整合驗收（自動啟動 Server、跑壓測與 Client 檢查，結束後關閉）：
 
 ```bash
