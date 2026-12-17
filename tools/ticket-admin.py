@@ -28,16 +28,15 @@ def read_workers(directory, workers):
     return clients, pending
 
 
-def print_status(stock, clients, workers, sale_date):
-    if sale_date:
-        print(f"高鐵販售日 {sale_date}  車次與區段庫存尚未接通")
-    elif stock:
-        total, remaining = map(int, stock)
-        print(
-            f"活動 #1  總票數 {total}  剩餘 {remaining}  有效訂單 {total - remaining}"
-        )
-    else:
+def print_status(legs, active_orders, clients, workers, sale_date):
+    print(f"高鐵販售日 {sale_date}")
+    if active_orders is None:
         print("庫存快照暫時無法讀取")
+    else:
+        print(f"有效訂單 {active_orders}")
+        print("車次  北桃  桃竹  竹中  中嘉  嘉南  南高（各相鄰區段餘位）")
+        for train, *remaining in legs:
+            print(train, *remaining, sep="\t")
     active = sum(len(rows) for rows in clients.values())
     authenticated = sum(row[0] != "0" for rows in clients.values() for row in rows)
     partial = "（部分統計）" if len(clients) != len(workers) else ""
@@ -62,17 +61,16 @@ def print_clients(clients):
         print("已讀取的 worker 快照中沒有連線")
 
 
-def print_orders(stock, orders):
-    if not stock:
+def print_orders(available, orders):
+    if not available:
         print("訂單快照暫時無法讀取")
         return 1
     if not orders:
         print("目前沒有訂單")
         return 0
-    print("訂單 ID\t帳號 ID\t最近動作\t目前狀態")
-    for order_id, account, active in orders:
-        action, state = ("BOOK", "有效") if active == "1" else ("CANCEL", "已取消")
-        print(f"{order_id}\t{account}\t{action}\t{state}")
+    print("訂單 ID\t帳號 ID\t日期\t車次\t起站\t迄站\t車廂-座位\t狀態")
+    for *fields, state in orders:
+        print(*fields, "有效" if state == "1" else "已取消", sep="\t")
     return 0
 
 
@@ -89,8 +87,8 @@ def main():
     except (OSError, ValueError) as error:
         parser.exit(1, f"無法讀取 server 快照：{error}\n")
 
-    workers, orders, stock = [], [], None
-    sale_date = None
+    workers, orders, legs = [], [], []
+    active_orders = sale_date = None
     for line in lines:
         kind, *fields = line.split("\t")
         if kind == "worker":
@@ -99,16 +97,15 @@ def main():
             sale_date, = fields
         elif kind == "order":
             orders.append(fields)
-        elif kind == "stock":
-            stock = fields
+        elif kind == "legs":
+            legs.append(fields)
+        elif kind == "active":
+            active_orders, = fields
     if args.command == "orders":
-        if sale_date:
-            print(f"高鐵販售日 {sale_date}  座位訂單尚未接通")
-            return 1
-        return print_orders(stock, orders)
+        return print_orders(active_orders is not None, orders)
     clients, pending = read_workers(args.directory, workers)
     if args.command == "status":
-        print_status(stock, clients, workers, sale_date)
+        print_status(legs, active_orders, clients, workers, sale_date)
     else:
         print_clients(clients)
     if pending:

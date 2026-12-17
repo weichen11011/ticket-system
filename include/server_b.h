@@ -17,5 +17,5 @@ void b_admin_close(int fd,const char *directory,int workers);
 void b_admin_server(int fd,const pid_t *workers, int count, uint32_t sale_date);
 void b_admin_worker(int fd,int index,const BConn *connections,uint64_t now);
 int b_master(int listener,const BConfig *cfg);
-int b_dispatch(BConn *c,const ctp_packet_t *p,uint32_t sale_date);
+int b_dispatch(BConn *c,const ctp_packet_t *p);
 #endif

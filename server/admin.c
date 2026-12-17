@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -64,12 +65,14 @@ void b_admin_close(int fd, const char *directory, int workers)
 
 void b_admin_server(int fd, const pid_t *workers, int count, uint32_t sale_date)
 {
-    unsigned remaining = 0, rows = 0;
+    uint8_t seats[TICKET_TRAIN_COUNT][TICKET_SEAT_COUNT];
+    unsigned rows = 0, active = 0;
     Order orders[ADMIN_ORDER_LIMIT];
-    /* Keep administrative reads off the transaction wait path. */
-    int available = !sale_date && sem_trywait(&shared->lock) == 0;
+    int available = sem_trywait(&shared->lock) == 0;
     if (available) {
-        remaining = shared->remaining;
+        memcpy(seats, shared->seats, sizeof seats);
+        for (unsigned i = 0; i < shared->count; i++)
+            active += shared->orders[i].ticket.state == ORDER_ACTIVE;
         for (unsigned i = shared->count; i > 0 && rows < ADMIN_ORDER_LIMIT; i--)
             orders[rows++] = shared->orders[i - 1];
         tx_unlock();
@@ -80,12 +83,25 @@ void b_admin_server(int fd, const pid_t *workers, int count, uint32_t sale_date)
     if (!file) return;
     for (int i = 0; i < count; i++)
         fprintf(file, "worker\t%d\t%ld\n", i + 1, (long)workers[i]);
-    if (sale_date) fprintf(file, "rail\t%" PRIu32 "\n", sale_date);
+    fprintf(file, "rail\t%u\n", sale_date);
     if (available) {
-        fprintf(file, "stock\t%u\t%u\n", (unsigned)STOCK, remaining);
-        for (unsigned i = 0; i < rows; i++)
-            fprintf(file, "order\t%" PRIu32 "\t%" PRIu32 "\t%d\n",
-                    orders[i].id, orders[i].account, orders[i].active);
+        fprintf(file, "active\t%u\n", active);
+        for (unsigned train = 0; train < TICKET_TRAIN_COUNT; train++) {
+            fprintf(file, "legs\t%u", 101 + train);
+            for (unsigned leg = 0; leg < CTP_LEG_COUNT; leg++) {
+                unsigned remaining = 0;
+                for (unsigned seat = 0; seat < TICKET_SEAT_COUNT; seat++)
+                    remaining += !(seats[train][seat] & (1u << leg));
+                fprintf(file, "\t%u", remaining);
+            }
+            fputc('\n', file);
+        }
+        for (unsigned i = 0; i < rows; i++) {
+            const TicketOrder *t = &orders[i].ticket;
+            fprintf(file, "order\t%u\t%u\t%u\t%u\t%u\t%u\t%u-%u%c\t%u\n",
+                    t->order_id, orders[i].account, t->date, t->train_id, t->from, t->to,
+                    t->seat.car, t->seat.row, t->seat.seat, t->state);
+        }
     }
     snapshot_publish(fd, "server.tsv", temp, file);
 }
