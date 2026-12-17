@@ -1,5 +1,9 @@
 /*
- * client.c - interactive CTP client.
+ * client.c - interactive CTP v2 rail booking client.
+ *
+ * After logging in it sends TRAINS date=0 to learn the travel date the server
+ * sells, and fills that date into every QUERY and BOOK. A NOT_FOUND reply
+ * makes it ask again, so a server restarted on another date needs no change here.
  *
  * Sends a heartbeat while idle and reconnects with 1/2/4 s backoff when the
  * connection drops. After reconnecting it logs in again and lists orders
@@ -9,6 +13,7 @@
 #include "logger.h"
 #include "netutil.h"
 #include "protocol.h"
+#include "rail.h"
 #include "security.h"
 
 #include <errno.h>
@@ -23,7 +28,6 @@
 
 static const char *g_host = "127.0.0.1";
 static uint16_t    g_port = 9000;
-static uint32_t    g_event = 1;
 static int         g_io_ms = 5000;          /* per-request deadline */
 static int         g_hb_ms = 5000;
 static int         g_max_retry = 5;
@@ -37,6 +41,7 @@ static uint32_t g_rid;
 static uint64_t g_last_tx_ms;
 static int      g_interactive;
 static int      g_reconnecting;   /* set inside reconnect() so a failed call there cannot recurse */
+static uint32_t g_date;           /* travel date from the last TRAINS reply; 0 = unknown */
 
 /*
  * stdin is read with read(2) into this buffer, not with stdio: fgets() could
@@ -97,6 +102,7 @@ static int connect_server(void)
 }
 
 static int  login(const char *user, const char *pass, int quiet);
+static int  refresh_date(void);
 static void show_orders(void);
 
 /* Returns 0 once reconnected (and re-logged-in if we were), -1 after giving up. */
@@ -131,6 +137,8 @@ static int reconnect(const char *why)
             }
             printf("  Logged in again as %s, checking orders first:\n", g_user);
             show_orders();
+            if (g_fd >= 0)
+                refresh_date();   /* the server may have restarted on another date */
             if (g_fd < 0) {
                 printf("  Connection dropped again while checking orders\n");
                 continue;
@@ -175,11 +183,6 @@ static int call(uint8_t op, const void *body, size_t len, uint16_t *st,
     return -1;
 }
 
-static void print_status(const char *what, uint16_t st)
-{
-    printf("%s: %s\n", what, st == CTP_ST_OK ? "OK" : ctp_status_name(st));
-}
-
 static int login(const char *user, const char *pass, int quiet)
 {
     if (g_fd < 0 && connect_server() < 0) {
@@ -207,6 +210,8 @@ static int login(const char *user, const char *pass, int quiet)
     if (!quiet)
         printf("Logged in as %s (user_id=%u)\n", user, uid);
     log_info(LOG_NO_REQ, "logged in as %s", user);
+    if (!quiet)
+        refresh_date();
     return 0;
 }
 
@@ -236,37 +241,212 @@ static void cmd_login(char *a1, char *a2)
     memset(p, 0, sizeof(p));
 }
 
-static void cmd_query(void)
+static void print_status(const char *what, uint16_t st)
 {
-    uint8_t body[4], out[16];
-    size_t n = 0;
-    uint16_t st;
-    ctp_put_u32(body, g_event);
-    if (call(CTP_OP_QUERY, body, 4, &st, out, sizeof(out), &n) != 0)
-        return;
-    if (st == CTP_ST_OK && n >= 12)
-        printf("Event %u: remaining %u / %u tickets\n", ctp_get_u32(out), ctp_get_u32(out + 4),
-               ctp_get_u32(out + 8));
-    else
-        print_status("Query", st);
+    printf("%s: %s\n", what, st == CTP_ST_OK ? "OK" : ctp_status_name(st));
 }
 
-static void cmd_book(void)
+/* Explains the route errors a beginner is most likely to hit. */
+static void print_trip_status(const char *what, uint16_t st, uint32_t train)
 {
-    uint8_t body[4], out[16];
+    char d[16];
+    if (st == CTP_ST_INVALID_ROUTE)
+        printf("%s: INVALID_ROUTE (odd trains run southbound %s -> %s, even trains northbound)\n",
+               what, ctp_station_name(CTP_STN_TAIPEI), ctp_station_name(CTP_STN_KAOHSIUNG));
+    else if (st == CTP_ST_NOT_FOUND && train)
+        printf("%s: NOT_FOUND (no train %u on %s)\n", what, train, rail_date(g_date, d));
+    else
+        print_status(what, st);
+}
+
+static int parse_route(const char *f, const char *t, uint8_t *from, uint8_t *to)
+{
+    *from = rail_station(f);
+    *to = rail_station(t);
+    if (*from && *to)
+        return 0;
+    printf("Unknown station: %s (use 1-7 or a name:", *from ? t : f);
+    for (uint8_t id = 1; id <= CTP_STATION_COUNT; id++)
+        printf(" %s", ctp_station_name(id));
+    printf(")\n");
+    return -1;
+}
+
+/* Parses "<train> <from> <to>"; prints usage and returns -1 when invalid. */
+static int parse_trip(const char *cmd, const char *t, const char *f, const char *to_s,
+                      uint32_t *train, uint8_t *from, uint8_t *to)
+{
+    if (!t || !f || !to_s) {
+        printf("Usage: %s <train> <from> <to>, e.g. %s 101 Taipei Kaohsiung "
+               "(station numbers 1-7 also work)\n", cmd, cmd);
+        return -1;
+    }
+    char *end;
+    unsigned long n = strtoul(t, &end, 10);
+    if (*end || n == 0 || n > UINT32_MAX) {
+        printf("Bad train number: %s\n", t);
+        return -1;
+    }
+    *train = (uint32_t)n;
+    return parse_route(f, to_s, from, to);
+}
+
+static ctp_train_entry_t g_trains[CTP_TRAINS_MAX];
+
+/*
+ * TRAINS with date=0 (the server's current travel date). Updates g_date and
+ * fills g_trains. Returns -1 if the link failed or the reply was malformed.
+ */
+static int trains_call(uint8_t from, uint8_t to, uint16_t *st, size_t *count)
+{
+    ctp_trains_req_t req = { .date = CTP_DATE_DEFAULT, .from = from, .to = to };
+    uint8_t body[CTP_TRAINS_REQ_SIZE], out[CTP_MAX_BODY];
+    ctp_trains_dates_t d;
+    size_t n = 0;
+
+    *count = 0;
+    ctp_encode_trains_req(body, sizeof(body), &req);
+    if (call(CTP_OP_TRAINS, body, sizeof(body), st, out, sizeof(out), &n) != 0)
+        return -1;
+    if (*st != CTP_ST_OK)
+        return 0;
+    if (ctp_decode_trains_res(out, n, &d, g_trains, CTP_TRAINS_MAX, count) != 0) {
+        printf("Train list: malformed reply\n");
+        return -1;
+    }
+    if (d.date != g_date) {
+        char a[16], b[16], c[16];
+        printf("Travel date: %s (bookable %s to %s)\n", rail_date(d.date, a),
+               rail_date(d.first_date, b), rail_date(d.last_date, c));
+        g_date = d.date;
+    }
+    return 0;
+}
+
+static int refresh_date(void)
+{
+    uint16_t st;
+    size_t cnt;
+    if (trains_call(CTP_STN_TAIPEI, CTP_STN_KAOHSIUNG, &st, &cnt) != 0)
+        return -1;
+    if (st != CTP_ST_OK) {
+        print_status("Train list", st);
+        return -1;
+    }
+    return 0;
+}
+
+static int need_date(void)
+{
+    return g_date == 0 ? refresh_date() : 0;
+}
+
+/* After NOT_FOUND: returns 1 if the server now sells a different date. */
+static int date_moved(void)
+{
+    uint32_t old = g_date;
+    return refresh_date() == 0 && g_date != old;
+}
+
+static void cmd_trains(const char *f, const char *t)
+{
+    uint8_t from, to;
+    uint16_t st;
+    size_t cnt;
+    char d[16], dep[16], arr[16];
+
+    if (!f || !t) {
+        printf("Usage: trains <from> <to>, e.g. trains Taipei Kaohsiung\n");
+        return;
+    }
+    if (parse_route(f, t, &from, &to) != 0 || trains_call(from, to, &st, &cnt) != 0)
+        return;
+    if (st != CTP_ST_OK) {
+        print_trip_status("Train list", st, 0);
+        return;
+    }
+    printf("%s -> %s on %s: %zu trains\n", ctp_station_name(from), ctp_station_name(to),
+           rail_date(g_date, d), cnt);
+    printf("  Train  Depart   Arrive   Seats left\n");
+    for (size_t i = 0; i < cnt; i++)
+        printf("  %-5u  %-7s  %-7s  %u\n", g_trains[i].train_id, rail_time(g_trains[i].depart, dep),
+               rail_time(g_trains[i].arrive, arr), g_trains[i].left_standard);
+}
+
+static void cmd_query(const char *a1, const char *a2, const char *a3)
+{
+    uint32_t train;
+    uint8_t from, to;
+    if (parse_trip("query", a1, a2, a3, &train, &from, &to) != 0 || need_date() != 0)
+        return;
+
+    for (int attempt = 0;; attempt++) {
+        ctp_query_req_t req = { .date = g_date, .train_id = train, .from = from, .to = to,
+                                .cls = CTP_CLASS_ANY };
+        uint8_t body[CTP_QUERY_REQ_SIZE], out[64];
+        uint32_t id, left, total;
+        size_t n = 0;
+        uint16_t st;
+        char d[16];
+
+        ctp_encode_query_req(body, sizeof(body), &req);
+        if (call(CTP_OP_QUERY, body, sizeof(body), &st, out, sizeof(out), &n) != 0)
+            return;
+        if (st == CTP_ST_OK) {
+            if (ctp_decode_query_res(out, n, &id, &left, &total) == 0)
+                printf("Train %u on %s, %s -> %s: %u / %u seats left\n", id, rail_date(g_date, d),
+                       ctp_station_name(from), ctp_station_name(to), left, total);
+            else
+                printf("Query: malformed reply\n");
+            return;
+        }
+        if (st == CTP_ST_NOT_FOUND && attempt == 0 && date_moved())
+            continue;   /* read-only, so retrying on the new date is safe */
+        print_trip_status("Query", st, train);
+        return;
+    }
+}
+
+static void cmd_book(const char *a1, const char *a2, const char *a3)
+{
+    uint32_t train;
+    uint8_t from, to;
+    if (parse_trip("book", a1, a2, a3, &train, &from, &to) != 0 || need_date() != 0)
+        return;
+
+    ctp_book_req_t req = { .date = g_date, .train_id = train, .from = from, .to = to,
+                           .cls = CTP_CLASS_ANY, .seat_pref = CTP_SEAT_PREF_NONE, .qty = 1 };
+    uint8_t body[CTP_BOOK_REQ_SIZE], out[64];
     size_t n = 0;
     uint16_t st;
-    ctp_put_u32(body, g_event);
-    if (call(CTP_OP_BOOK, body, 4, &st, out, sizeof(out), &n) != 0)
+    char d[16], s[8];
+
+    ctp_encode_book_req(body, sizeof(body), &req);
+    if (call(CTP_OP_BOOK, body, sizeof(body), &st, out, sizeof(out), &n) != 0)
         return;
-    if (st == CTP_ST_OK && n >= 8)
-        printf("Booked! Order ID %u, %u tickets left\n", ctp_get_u32(out), ctp_get_u32(out + 4));
-    else if (st == CTP_ST_SOLD_OUT)
-        printf("Sold out\n");
-    else if (st == CTP_ST_ALREADY_BOOKED)
-        printf("You already have an active order (one ticket per account)\n");
-    else
-        print_status("Book", st);
+    if (st == CTP_ST_OK) {
+        ctp_booked_seat_t seat;
+        uint32_t left;
+        size_t cnt = 0;
+        if (ctp_decode_book_res(out, n, &left, &seat, 1, &cnt) != 0 || cnt != 1) {
+            printf("Book: OK but the reply was malformed; run order to see the ticket\n");
+            return;
+        }
+        printf("Booked! Order %u: train %u on %s, %s -> %s, car %u seat %s; %u seats left on this route\n",
+               seat.order_id, train, rail_date(g_date, d), ctp_station_name(from),
+               ctp_station_name(to), seat.seat.car, rail_seat(&seat.seat, s), left);
+    } else if (st == CTP_ST_SOLD_OUT) {
+        printf("Sold out: no seat is free all the way from %s to %s on train %u\n",
+               ctp_station_name(from), ctp_station_name(to), train);
+    } else if (st == CTP_ST_ALREADY_BOOKED) {
+        printf("You already have an active order on train %u for %s (one per train per day)\n",
+               train, rail_date(g_date, d));
+    } else if (st == CTP_ST_NOT_FOUND && date_moved()) {
+        /* Never rebook on another date by ourselves: the user picks the day. */
+        printf("Nothing was booked: the travel date changed, check trains and book again\n");
+    } else {
+        print_trip_status("Book", st, train);
+    }
 }
 
 static void cmd_cancel(const char *arg)
@@ -281,8 +461,9 @@ static void cmd_cancel(const char *arg)
     ctp_put_u32(body, (uint32_t)strtoul(arg, NULL, 10));
     if (call(CTP_OP_CANCEL, body, 4, &st, out, sizeof(out), &n) != 0)
         return;
-    if (st == CTP_ST_OK && n >= 8)
-        printf("Cancelled order %u, %u tickets left\n", ctp_get_u32(out), ctp_get_u32(out + 4));
+    if (st == CTP_ST_OK && n >= CTP_CANCEL_RES_SIZE)
+        printf("Cancelled order %u; %u seats left on that route\n", ctp_get_u32(out),
+               ctp_get_u32(out + 4));
     else if (st == CTP_ST_NOT_OWNER)
         printf("Cancel failed: the order is not yours, or it was already cancelled\n");
     else
@@ -291,27 +472,34 @@ static void cmd_cancel(const char *arg)
 
 static void show_orders(void)
 {
+    static ctp_order_entry_t ords[CTP_ORDERS_MAX];
     uint8_t body[4], out[CTP_MAX_BODY];
-    size_t n = 0;
+    size_t n = 0, cnt = 0;
     uint16_t st;
-    ctp_put_u32(body, g_event);
+
+    ctp_put_u32(body, CTP_DATE_ALL);
     if (call(CTP_OP_ORDER, body, 4, &st, out, sizeof(out), &n) != 0)
         return;
-    if (st != CTP_ST_OK || n < 4) {
+    if (st != CTP_ST_OK) {
         print_status("Order query", st);
         return;
     }
-    uint32_t cnt = ctp_get_u32(out);
+    if (ctp_decode_order_res(out, n, ords, CTP_ORDERS_MAX, &cnt) != 0) {
+        printf("Order query: malformed reply\n");
+        return;
+    }
     if (cnt == 0) {
         printf("No orders yet\n");
         return;
     }
-    for (uint32_t i = 0; i < cnt && 4 + (i + 1) * 12 <= n; i++) {
-        const uint8_t *e = out + 4 + i * 12;
-        uint32_t state = ctp_get_u32(e + 8);
-        printf("  Order %u  event %u  %s\n", ctp_get_u32(e), ctp_get_u32(e + 4),
-               state == CTP_ORDER_ACTIVE ? "active" :
-               state == CTP_ORDER_CANCELLED ? "cancelled" : "unknown state");
+    for (size_t i = 0; i < cnt; i++) {
+        const ctp_order_entry_t *o = &ords[i];
+        char d[16], s[8];
+        printf("  Order %u  %s  train %u  %s -> %s  car %u seat %s  %s\n", o->order_id,
+               rail_date(o->date, d), o->train_id, ctp_station_name(o->from),
+               ctp_station_name(o->to), o->seat.car, rail_seat(&o->seat, s),
+               o->state == CTP_ORDER_ACTIVE ? "active" :
+               o->state == CTP_ORDER_CANCELLED ? "cancelled" : "unknown state");
     }
 }
 
@@ -340,17 +528,19 @@ static int heartbeat(void)
 
 static void help(void)
 {
-    printf("Commands:\n"
+    printf("Commands (stations: 1-7 or Taipei Taoyuan Hsinchu Taichung Chiayi Tainan Kaohsiung):\n"
            "  login <user> <password> | login <number>   log in (test accounts user0001/pass0001 ...)\n"
-           "  query                                      show remaining tickets\n"
-           "  book                                       book a ticket\n"
+           "  trains <from> <to>                         list trains and free seats for a route\n"
+           "  query <train> <from> <to>                  free seats on one train for a route\n"
+           "  book <train> <from> <to>                   book one seat, e.g. book 101 Taipei Taichung\n"
            "  order                                      list my orders\n"
            "  cancel <order ID>                          cancel an order\n"
            "  logout                                     log out\n"
            "  hb                                         send one heartbeat now\n"
            "  reconnect                                  reconnect manually\n"
            "  sleep <seconds>                            wait (heartbeats continue; for testing)\n"
-           "  quit                                       exit\n");
+           "  quit                                       exit\n"
+           "Odd trains run southbound (Taipei -> Kaohsiung), even trains northbound.\n");
 }
 
 /* Returns 1 to exit. */
@@ -362,14 +552,20 @@ static int dispatch(char *line, uint64_t *sleep_until)
         return 0;
     char *a1 = strtok_r(NULL, " \t\r\n", &save);
     char *a2 = strtok_r(NULL, " \t\r\n", &save);
-    if (!g_interactive)
-        printf("> %s%s%s\n", cmd, a1 ? " " : "", a1 ? a1 : "");
+    char *a3 = strtok_r(NULL, " \t\r\n", &save);
+    if (!g_interactive) {
+        int secret = !strcmp(cmd, "login");   /* never echo a password */
+        const char *e2 = secret ? NULL : a2, *e3 = secret ? NULL : a3;
+        printf("> %s%s%s%s%s%s%s\n", cmd, a1 ? " " : "", a1 ? a1 : "", e2 ? " " : "",
+               e2 ? e2 : "", e3 ? " " : "", e3 ? e3 : "");
+    }
 
     if (!strcmp(cmd, "quit") || !strcmp(cmd, "exit")) return 1;
     else if (!strcmp(cmd, "login"))     cmd_login(a1, a2);
-    else if (!strcmp(cmd, "query"))     cmd_query();
-    else if (!strcmp(cmd, "book"))      cmd_book();
-    else if (!strcmp(cmd, "order"))     show_orders();
+    else if (!strcmp(cmd, "trains"))    cmd_trains(a1, a2);
+    else if (!strcmp(cmd, "query"))     cmd_query(a1, a2, a3);
+    else if (!strcmp(cmd, "book"))      cmd_book(a1, a2, a3);
+    else if (!strcmp(cmd, "order") || !strcmp(cmd, "orders")) show_orders();
     else if (!strcmp(cmd, "cancel"))    cmd_cancel(a1);
     else if (!strcmp(cmd, "logout"))    cmd_logout();
     else if (!strcmp(cmd, "hb"))        { if (heartbeat() == 0) printf("Heartbeat OK\n"); }
@@ -408,7 +604,7 @@ static void on_socket_event(void)
 static void usage(const char *prog)
 {
     fprintf(stderr,
-        "Usage: %s [-h host] [-p port] [-u user -w pass] [-e event] [-t io_ms]\n"
+        "Usage: %s [-h host] [-p port] [-u user -w pass] [-t io_ms]\n"
         "          [-H heartbeat_ms] [-r max_retry] [-v]\n", prog);
 }
 
@@ -417,13 +613,12 @@ int main(int argc, char **argv)
     const char *auto_user = NULL, *auto_pass = NULL;
     log_level_t lv = LV_WARN;
     int opt;
-    while ((opt = getopt(argc, argv, "h:p:u:w:e:t:H:r:v")) != -1) {
+    while ((opt = getopt(argc, argv, "h:p:u:w:t:H:r:v")) != -1) {
         switch (opt) {
         case 'h': g_host = optarg; break;
         case 'p': g_port = (uint16_t)atoi(optarg); break;
         case 'u': auto_user = optarg; break;
         case 'w': auto_pass = optarg; break;
-        case 'e': g_event = (uint32_t)strtoul(optarg, NULL, 10); break;
         case 't': g_io_ms = atoi(optarg); break;
         case 'H': g_hb_ms = atoi(optarg); break;
         case 'r': g_max_retry = atoi(optarg); break;
@@ -438,7 +633,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IOLBF, 0);
     g_interactive = isatty(STDIN_FILENO);
 
-    printf("CTP ticket client -> %s:%u (event %u), type help for commands\n", g_host, g_port, g_event);
+    printf("CTP rail booking client -> %s:%u, type help for commands\n", g_host, g_port);
     if (connect_server() < 0) {
         printf("Cannot connect to %s:%u: %s\n", g_host, g_port, strerror(errno));
         if (reconnect("cannot connect at startup") != 0)
