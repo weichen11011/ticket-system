@@ -7,8 +7,9 @@
 void publish(Event e){if(mq_send(queue,(char*)&e,sizeof e,0)<0&&errno!=EAGAIN)perror("mq notification");}
 static int drain(FILE *f,unsigned *cursor){
  for(;;){if(tx_lock())return errno==ETIMEDOUT?0:-1;
- if(*cursor>=shared->event_count){tx_unlock();return 0;}
- Event e=shared->events[*cursor];tx_unlock();
+ shared->event_done=*cursor;   /* everything before cursor is in the file: its ring slots may be reused */
+ if(*cursor==shared->event_count){tx_unlock();return 0;}
+ Event e=shared->events[*cursor%EVENT_RING];tx_unlock();
  if(fprintf(f,"%s %u %u %u %u %u %u %u %u %c\n",e.cancel?"CANCEL":"BOOK",e.id,e.account,e.ticket.date,e.ticket.train_id,e.ticket.from,e.ticket.to,e.ticket.seat.car,e.ticket.seat.row,e.ticket.seat.seat)<0||fflush(f)<0)return -1;
  (*cursor)++;}
 }

@@ -73,8 +73,8 @@ void b_admin_server(int fd, const pid_t *workers, int count, uint32_t sale_date)
         memcpy(seats, shared->seats, sizeof seats);
         for (unsigned i = 0; i < shared->count; i++)
             active += shared->orders[i].ticket.state == ORDER_ACTIVE;
-        for (unsigned i = shared->count; i > 0 && rows < ADMIN_ORDER_LIMIT; i--)
-            orders[rows++] = shared->orders[i - 1];
+        /* Slots are reused after cancellation, so slot order is not age order. */
+        rows = orders_newest(orders, ADMIN_ORDER_LIMIT, 0, 0);
         tx_unlock();
     }
 

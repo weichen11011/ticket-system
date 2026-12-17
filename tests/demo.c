@@ -119,6 +119,54 @@ static void test_history_dates_timetable_unsupported(void)
     puts("history dates timetable unsupported PASS");
 }
 
+/*
+ * More book/cancel cycles than there are order slots: cancelled slots are
+ * reused, IDs keep growing, an active order is never overwritten, and a full
+ * journal ring answers BUSY without changing anything. No writer runs here,
+ * so the test marks events as written itself.
+ */
+static void test_order_slot_reuse(void)
+{
+    fresh();
+    assert(book(2, 103, 1, 7) == T_OK && id == 1);   /* stays active throughout */
+    uint32_t last = id;
+    for (unsigned i = 0; i < ORDER_SLOTS + 500; i++) {
+        assert(book(1, 101, 1, 7) == T_OK && id == last + 1);
+        last = id;
+        assert(ticket_cancel(1, id, &remaining) == T_OK && remaining == STOCK);
+        shared->event_done = shared->event_count;
+    }
+    assert(shared->count == ORDER_SLOTS && last == ORDER_SLOTS + 501);
+
+    /* The active order kept its slot, its seat and its ID. */
+    assert(shared->orders[0].ticket.order_id == 1 &&
+           shared->orders[0].ticket.state == ORDER_ACTIVE);
+    assert(ticket_query(D, 103, 1, 7, 1, &remaining) == T_OK && remaining == STOCK - 1);
+
+    /* Orders in reused slots can still be found by ID. */
+    assert(book(1, 101, 1, 7) == T_OK && id == last + 1 && id > ORDER_SLOTS);
+    uint32_t reused = id;
+    assert(ticket_order(1, 0, NULL, 0, &remaining) == T_OK);   /* cap 0 is allowed */
+    TicketOrder list[TICKET_ORDER_MAX];
+    uint32_t n = 0;
+    assert(ticket_order(1, 0, list, TICKET_ORDER_MAX, &n) == T_OK && n == TICKET_ORDER_MAX);
+    assert(list[0].order_id == reused && list[0].state == ORDER_ACTIVE);
+    for (uint32_t i = 1; i < n; i++)
+        assert(list[i].order_id == list[i - 1].order_id - 1 && list[i].state == ORDER_CANCELLED);
+    assert(ticket_order(2, 0, list, TICKET_ORDER_MAX, &n) == T_OK && n == 1 && list[0].order_id == 1);
+
+    /* Journal ring full: BOOK and CANCEL answer BUSY and change nothing. */
+    shared->event_done = shared->event_count - EVENT_RING;
+    unsigned next = shared->next_id;
+    assert(book(3, 105, 1, 7) == T_BUSY && shared->next_id == next);
+    assert(ticket_query(D, 105, 1, 7, 1, &remaining) == T_OK && remaining == STOCK);
+    assert(ticket_cancel(1, reused, &remaining) == T_BUSY);
+    shared->event_done = shared->event_count;
+    assert(ticket_cancel(1, reused, &remaining) == T_OK);
+    assert(ticket_cancel(2, 1, &remaining) == T_OK && remaining == STOCK);
+    puts("order slot reuse PASS");
+}
+
 /* EOF on the gate releases all child processes to compete for seats. */
 static void booking_child(unsigned index, int gate[2])
 {
@@ -173,6 +221,7 @@ int main(void)
     test_segment_reuse();
     test_overlap_cancellation_direction_duplicate();
     test_history_dates_timetable_unsupported();
+    test_order_slot_reuse();
     test_concurrent_booking_and_journal();
     return 0;
 }
