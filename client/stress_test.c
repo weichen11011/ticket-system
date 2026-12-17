@@ -367,7 +367,16 @@ int main(int argc, char **argv)
         case 'p': cfg.port = (uint16_t)atoi(optarg); break;
         case 'n': cfg.nconn = (unsigned)atoi(optarg); break;
         case 'u': cfg.first_user = (unsigned)atoi(optarg); break;
-        case 'T': cfg.train = (uint32_t)strtoul(optarg, NULL, 10); break;
+        case 'T': {
+            char *end;
+            unsigned long t = strtoul(optarg, &end, 10);
+            if (*optarg < '1' || *optarg > '9' || *end != '\0' || t > UINT32_MAX) {
+                fprintf(stderr, "Bad -T: use a train number such as 101\n");
+                return 2;
+            }
+            cfg.train = (uint32_t)t;
+            break;
+        }
         case 'R':
             if (parse_routes(optarg, &cfg) != 0) {
                 fprintf(stderr, "Bad -R: use pairs like 1-7 or 1-4,4-7, all in one direction\n");
@@ -404,6 +413,14 @@ int main(int argc, char **argv)
                 cfg.first_user, cfg.first_user + cfg.nconn - 1, SEC_DEFAULT_ACCOUNTS);
         return 2;
     }
+    for (unsigned i = 0; i < cfg.nroutes; i++) {
+        if (!ctp_route_matches_train(cfg.train, cfg.from[i], cfg.to[i])) {
+            fprintf(stderr, "Train %u does not run %u -> %u: odd trains run southbound "
+                            "(1 -> 7), even trains northbound\n",
+                    cfg.train, cfg.from[i], cfg.to[i]);
+            return 2;
+        }
+    }
     if (cfg.repeat > 0x7E) {
         fprintf(stderr, "-k is at most 126 (the Request ID sequence has only 7 bits)\n");
         return 2;
@@ -421,8 +438,16 @@ int main(int argc, char **argv)
     }
 
     /* helper account outside this round, used for TRAINS and the final check */
-    unsigned helper = cfg.first_user + cfg.nconn <= SEC_DEFAULT_ACCOUNTS
-                          ? cfg.first_user + cfg.nconn : cfg.first_user;
+    unsigned helper;
+    if (cfg.first_user + cfg.nconn <= SEC_DEFAULT_ACCOUNTS) {
+        helper = cfg.first_user + cfg.nconn;
+    } else if (cfg.first_user > 1) {
+        helper = cfg.first_user - 1;
+    } else {
+        helper = cfg.first_user;   /* every account is in the round; it only queries */
+        fprintf(stderr, "[stress] no spare account: the date and the check use user%04u\n",
+                helper);
+    }
     if (cfg.date == 0 && fetch_date(&cfg, helper, &cfg.date) != 0) {
         fprintf(stderr, "[stress] round aborted: cannot get the travel date from %s:%u\n",
                 cfg.host, cfg.port);

@@ -233,12 +233,19 @@ static const char *route_status(uint16_t st)
     return ctp_status_name(st);
 }
 
-/* TRAINS date=0 for the current route; posts the list and the date it is for. */
+/*
+ * TRAINS date=0 for the current route; posts the list and the date it is for.
+ * With the same station on both ends it asks for 1 -> 7 just to learn the date
+ * and posts an empty list.
+ */
 static void net_trains(void)
 {
     static uint8_t out[CTP_MAX_BODY];
     static ctp_train_entry_t all[CTP_TRAINS_MAX];
-    ctp_trains_req_t req = { .date = CTP_DATE_DEFAULT, .from = n_from, .to = n_to };
+    int same = n_from == n_to;
+    ctp_trains_req_t req = { .date = CTP_DATE_DEFAULT,
+                             .from = same ? CTP_STN_TAIPEI : n_from,
+                             .to = same ? CTP_STN_KAOHSIUNG : n_to };
     uint8_t body[CTP_TRAINS_REQ_SIZE];
     ctp_trains_dates_t d;
     size_t n = 0, cnt = 0;
@@ -255,7 +262,7 @@ static void net_trains(void)
         post_log("Train list: malformed reply");
         return;
     }
-    n_ntrains = cnt < MAX_TRAINS ? cnt : MAX_TRAINS;
+    n_ntrains = same ? 0 : cnt < MAX_TRAINS ? cnt : MAX_TRAINS;
     memcpy(n_trains, all, n_ntrains * sizeof(all[0]));
 
     result_t *r = g_new0(result_t, 1);
@@ -489,8 +496,10 @@ static job_t *new_job(job_kind_t kind)
 {
     job_t *j = g_new0(job_t, 1);
     j->kind = kind;
-    j->from = combo_station(ui.from);
-    j->to = combo_station(ui.to);
+    if (ui.alive) {   /* the combos are gone once the window is destroyed */
+        j->from = combo_station(ui.from);
+        j->to = combo_station(ui.to);
+    }
     return j;
 }
 
@@ -569,9 +578,12 @@ static void ui_set_trains(const result_t *r)
     ui.date = r->date;
     ui.list_from = r->from;
     ui.list_to = r->to;
-    gchar *markup = g_markup_printf_escaped("Travel date <b>%s</b>   ·   %s → %s",
-                                            rail_date(r->date, d), ctp_station_name(r->from),
-                                            ctp_station_name(r->to));
+    gchar *markup = r->from == r->to
+        ? g_markup_printf_escaped("Travel date <b>%s</b>   ·   pick two different stations",
+                                  rail_date(r->date, d))
+        : g_markup_printf_escaped("Travel date <b>%s</b>   ·   %s → %s",
+                                  rail_date(r->date, d), ctp_station_name(r->from),
+                                  ctp_station_name(r->to));
     gtk_label_set_markup(GTK_LABEL(ui.date_lbl), markup);
     g_free(markup);
 
@@ -948,6 +960,13 @@ static void build_ui(const char *host, const char *port, const char *user, const
     gtk_box_pack_start(GTK_BOX(box), section("Your ticket"), FALSE, FALSE, 0);
     ui.ticket = gtk_label_new("Select a train and press Book (or double-click it)");
     gtk_widget_set_halign(ui.ticket, GTK_ALIGN_START);
+    gtk_label_set_yalign(GTK_LABEL(ui.ticket), 0.0f);
+    PangoLayout *pl = gtk_widget_create_pango_layout(ui.ticket, NULL);
+    pango_layout_set_markup(pl, "<span size='large'>X\nX\nX</span>", -1);
+    int ticket_h;
+    pango_layout_get_pixel_size(pl, NULL, &ticket_h);
+    g_object_unref(pl);
+    gtk_widget_set_size_request(ui.ticket, -1, ticket_h);   /* a booked ticket is 3 lines */
     gtk_box_pack_start(GTK_BOX(box), ui.ticket, FALSE, FALSE, 0);
 
     /* My orders */
@@ -957,7 +976,7 @@ static void build_ui(const char *host, const char *port, const char *user, const
     scroll = gtk_scrolled_window_new(NULL, NULL);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER,
                                    GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scroll), 84);
+    gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scroll), 126);
     gtk_container_add(GTK_CONTAINER(scroll), ui.orders);
     frame = gtk_frame_new(NULL);
     gtk_container_add(GTK_CONTAINER(frame), scroll);
