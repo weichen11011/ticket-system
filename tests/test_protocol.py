@@ -278,13 +278,18 @@ def t_bad_magic(h, p):
     c.close()
 
 
-@case("最大 Body（4096 B）可被接受")
+@case("最大 Body（4096 B）可完整收下；HEARTBEAT/LOGOUT 帶 Body 回 BAD_REQUEST，連線保持")
 def t_max_body(h, p):
     c = Conn(h, p)
-    # HEARTBEAT 帶大 body：伺服器應能收下並回應（不在意內容）
+    # 4096 B 沒超過上限，不能回 TOO_LARGE 或斷線。HEARTBEAT 的 Body 規定是空的，
+    # 所以要以 ERROR 回 BAD_REQUEST（docs/protocol.md 第 3、4 節）。
     c.send(packet(OP["HEARTBEAT"], 41, b"\xAA" * MAX_BODY))
-    _, req, st, _ = c.recv_packet()
-    assert req == 41 and st == ST["OK"], ST_NAME.get(st)
+    op, req, st, _ = c.recv_packet()
+    assert req == 41 and op == OP["ERROR"] and st == ST["BAD_REQUEST"], ST_NAME.get(st)
+    op, st, _ = c.call(OP["LOGOUT"], 42, b"\x00")
+    assert op == OP["ERROR"] and st == ST["BAD_REQUEST"], ST_NAME.get(st)
+    _, st, _ = c.call(OP["HEARTBEAT"], 43)
+    assert st == ST["OK"], ST_NAME.get(st)
     c.close()
 
 

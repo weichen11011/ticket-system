@@ -377,6 +377,14 @@ static void handle_request(conn_t *c, const ctp_packet_t *p)
 
     log_packet(LV_DEBUG, "RX", h);
 
+    /* HEARTBEAT and LOGOUT bodies must be empty; a bad body is checked before
+     * login, like every other BAD_REQUEST (docs/protocol.md). */
+    if ((h->opcode == CTP_OP_HEARTBEAT || h->opcode == CTP_OP_LOGOUT) && h->length != 0) {
+        log_info(h->request_id, "%s rejected: body must be empty", ctp_opcode_name(h->opcode));
+        connbuf_tx_error(tx, h->request_id, CTP_ST_BAD_REQUEST);
+        return;
+    }
+
     ctp_status_t st = session_authorize(&c->sess, h->opcode);
     if (st != CTP_ST_OK) {
         log_info(h->request_id, "%s rejected: %s", ctp_opcode_name(h->opcode),
