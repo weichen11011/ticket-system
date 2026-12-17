@@ -105,7 +105,6 @@ Test accounts are `user0001`–`user2000` with passwords `pass0001`–`pass2000`
 ./build/stress_test -p 9000 -n 100      # 100 connections book a full-route seat on train 101 at once
 ```
 
-Integration acceptance (starts the server, runs the stress tester and client checks, then stops it):
 
 ```bash
 python3 tests/test_concurrency.py --server build/server --clients 1000
