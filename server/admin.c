@@ -15,28 +15,33 @@ static FILE *snapshot_open(int dir, const char *name, char temp[ADMIN_NAME_SIZE]
 {
     snprintf(temp, ADMIN_NAME_SIZE, ".%s.tmp", name);
     int fd = openat(dir, temp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return NULL;
+    if (fd < 0)
+        return NULL;
     FILE *file = fdopen(fd, "w");
-    if (!file) close(fd);
+    if (!file)
+        close(fd);
     return file;
 }
 
 static void snapshot_publish(int dir, const char *name, const char *temp, FILE *file)
 {
     int failed = ferror(file);
-    if (fclose(file) == 0 && !failed && renameat(dir, temp, dir, name) == 0) return;
+    if (fclose(file) == 0 && !failed && renameat(dir, temp, dir, name) == 0)
+        return;
     unlinkat(dir, temp, 0);
 }
 
 int b_admin_open(const char *directory)
 {
-    if (mkdir(directory, 0700) < 0) return -1;
+    if (mkdir(directory, 0700) < 0)
+        return -1;
     int fd = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     int saved = errno;
     if (fd >= 0) {
         struct stat info;
         if (fstat(fd, &info) == 0) {
-            if ((info.st_mode & 0777) == 0700) return fd;
+            if ((info.st_mode & 0777) == 0700)
+                return fd;
             saved = EACCES;
         } else {
             saved = errno;
@@ -80,7 +85,8 @@ void b_admin_server(int fd, const pid_t *workers, int count, uint32_t sale_date)
 
     char temp[ADMIN_NAME_SIZE];
     FILE *file = snapshot_open(fd, "server.tsv", temp);
-    if (!file) return;
+    if (!file)
+        return;
     for (int i = 0; i < count; i++)
         fprintf(file, "worker\t%d\t%ld\n", i + 1, (long)workers[i]);
     fprintf(file, "rail\t%u\n", sale_date);
@@ -98,9 +104,9 @@ void b_admin_server(int fd, const pid_t *workers, int count, uint32_t sale_date)
         }
         for (unsigned i = 0; i < rows; i++) {
             const TicketOrder *t = &orders[i].ticket;
-            fprintf(file, "order\t%u\t%u\t%u\t%u\t%u\t%u\t%u-%u%c\t%u\n",
-                    t->order_id, orders[i].account, t->date, t->train_id, t->from, t->to,
-                    t->seat.car, t->seat.row, t->seat.seat, t->state);
+            fprintf(file, "order\t%u\t%u\t%u\t%u\t%u\t%u\t%u-%u%c\t%u\n", t->order_id,
+                    orders[i].account, t->date, t->train_id, t->from, t->to, t->seat.car,
+                    t->seat.row, t->seat.seat, t->state);
         }
     }
     snapshot_publish(fd, "server.tsv", temp, file);
@@ -111,14 +117,15 @@ void b_admin_worker(int fd, int index, const BConn *connections, uint64_t now)
     char name[ADMIN_NAME_SIZE], temp[ADMIN_NAME_SIZE];
     snprintf(name, sizeof name, "worker-%d.tsv", index);
     FILE *file = snapshot_open(fd, name, temp);
-    if (!file) return;
+    if (!file)
+        return;
     fprintf(file, "%ld\n", (long)getpid());
     for (unsigned i = 0; i < B_MAX_CONN; i++) {
         const BConn *conn = &connections[i];
-        if (conn->fd < 0) continue;
+        if (conn->fd < 0)
+            continue;
         const session_t *session = &conn->session;
-        fprintf(file, "%" PRIu32 "\t%" PRIu64 "\t",
-                session->authenticated ? session->user_id : 0,
+        fprintf(file, "%" PRIu32 "\t%" PRIu64 "\t", session->authenticated ? session->user_id : 0,
                 (now - conn->last_ms) / 1000);
         if (session->authenticated) {
             for (const unsigned char *c = (const unsigned char *)session->username; *c; c++)

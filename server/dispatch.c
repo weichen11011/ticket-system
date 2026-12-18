@@ -6,22 +6,32 @@
 static ctp_status_t map_status(TicketStatus status)
 {
     switch (status) {
-    case T_OK: return CTP_ST_OK;
-    case T_SOLD_OUT: return CTP_ST_SOLD_OUT;
-    case T_ALREADY_BOOKED: return CTP_ST_ALREADY_BOOKED;
-    case T_NOT_OWNER: return CTP_ST_NOT_OWNER;
-    case T_BUSY: return CTP_ST_BUSY;
-    case T_BAD_REQUEST: return CTP_ST_BAD_REQUEST;
-    case T_NOT_FOUND: return CTP_ST_NOT_FOUND;
-    case T_INVALID_ROUTE: return CTP_ST_INVALID_ROUTE;
-    case T_NOT_SUPPORTED: return CTP_ST_NOT_SUPPORTED;
-    default: return CTP_ST_INTERNAL;
+    case T_OK:
+        return CTP_ST_OK;
+    case T_SOLD_OUT:
+        return CTP_ST_SOLD_OUT;
+    case T_ALREADY_BOOKED:
+        return CTP_ST_ALREADY_BOOKED;
+    case T_NOT_OWNER:
+        return CTP_ST_NOT_OWNER;
+    case T_BUSY:
+        return CTP_ST_BUSY;
+    case T_BAD_REQUEST:
+        return CTP_ST_BAD_REQUEST;
+    case T_NOT_FOUND:
+        return CTP_ST_NOT_FOUND;
+    case T_INVALID_ROUTE:
+        return CTP_ST_INVALID_ROUTE;
+    case T_NOT_SUPPORTED:
+        return CTP_ST_NOT_SUPPORTED;
+    default:
+        return CTP_ST_INTERNAL;
     }
 }
 
 static ctp_seat_t wire_seat(TicketSeat seat)
 {
-    return (ctp_seat_t){.car=seat.car, .row=seat.row, .seat=seat.seat, .cls=seat.class_id};
+    return (ctp_seat_t){.car = seat.car, .row = seat.row, .seat = seat.seat, .cls = seat.class_id};
 }
 
 static TicketStatus trains(const ctp_trains_req_t *req, uint8_t *out, size_t cap, int *len)
@@ -29,14 +39,20 @@ static TicketStatus trains(const ctp_trains_req_t *req, uint8_t *out, size_t cap
     TicketTrain rows[TICKET_TRAIN_COUNT];
     ctp_train_entry_t entries[TICKET_TRAIN_COUNT];
     uint32_t count = 0;
-    TicketStatus status = ticket_trains(req->date, req->from, req->to, rows, TICKET_TRAIN_COUNT, &count);
-    if (status != T_OK) return status;
-    if (count > TICKET_TRAIN_COUNT) return T_INTERNAL;
+    TicketStatus status =
+        ticket_trains(req->date, req->from, req->to, rows, TICKET_TRAIN_COUNT, &count);
+    if (status != T_OK)
+        return status;
+    if (count > TICKET_TRAIN_COUNT)
+        return T_INTERNAL;
     for (uint32_t i = 0; i < count; i++) {
-        entries[i] = (ctp_train_entry_t){.train_id=rows[i].train_id, .depart=rows[i].departure,
-            .arrive=rows[i].arrival, .left_standard=rows[i].remaining, .left_business=0};
+        entries[i] = (ctp_train_entry_t){.train_id = rows[i].train_id,
+                                         .depart = rows[i].departure,
+                                         .arrive = rows[i].arrival,
+                                         .left_standard = rows[i].remaining,
+                                         .left_business = 0};
     }
-    ctp_trains_dates_t dates = {.date=req->date ? req->date : ticket_default_date()};
+    ctp_trains_dates_t dates = {.date = req->date ? req->date : ticket_default_date()};
     ticket_date_range(&dates.first_date, &dates.last_date);
     *len = ctp_encode_trains_res(out, cap, &dates, entries, count);
     return T_OK;
@@ -55,12 +71,18 @@ static TicketStatus orders(uint32_t user, uint32_t date, uint8_t *out, size_t ca
     } else if (status != T_OK) {
         return status;
     }
-    if (count > limit) return T_INTERNAL;
+    if (count > limit)
+        return T_INTERNAL;
     for (uint32_t i = 0; i < count; i++) {
         /* C selects newest first. The wire list displays that window oldest first. */
         TicketOrder *r = &rows[count - 1 - i];
-        entries[i] = (ctp_order_entry_t){.order_id=r->order_id, .date=r->date, .train_id=r->train_id,
-            .from=r->from, .to=r->to, .state=r->state, .seat=wire_seat(r->seat)};
+        entries[i] = (ctp_order_entry_t){.order_id = r->order_id,
+                                         .date = r->date,
+                                         .train_id = r->train_id,
+                                         .from = r->from,
+                                         .to = r->to,
+                                         .state = r->state,
+                                         .seat = wire_seat(r->seat)};
     }
     *len = ctp_encode_order_res(out, cap, entries, count);
     return T_OK;
@@ -76,20 +98,34 @@ int b_dispatch(BConn *c, const ctp_packet_t *p)
     uint32_t value = 0, remaining = 0, id = 0;
     ctp_status_t st = CTP_ST_OK;
     switch (h->opcode) {
-    case CTP_OP_LOGIN: break; /* session_login validates the login frame. */
-    case CTP_OP_HEARTBEAT: case CTP_OP_LOGOUT:
-        if (h->length) st = CTP_ST_BAD_REQUEST;
+    case CTP_OP_LOGIN:
+        break; /* session_login validates the login frame. */
+    case CTP_OP_HEARTBEAT:
+    case CTP_OP_LOGOUT:
+        if (h->length)
+            st = CTP_ST_BAD_REQUEST;
         break;
-    case CTP_OP_TRAINS: st = ctp_decode_trains_req(p->body, h->length, &timetable); break;
-    case CTP_OP_QUERY: st = ctp_decode_query_req(p->body, h->length, &query); break;
-    case CTP_OP_BOOK: st = ctp_decode_book_req(p->body, h->length, &book); break;
-    case CTP_OP_ORDER: case CTP_OP_CANCEL:
-        if (ctp_decode_u32_body(p->body, h->length, &value) < 0) st = CTP_ST_BAD_REQUEST;
+    case CTP_OP_TRAINS:
+        st = ctp_decode_trains_req(p->body, h->length, &timetable);
         break;
-    default: st = CTP_ST_BAD_REQUEST;
+    case CTP_OP_QUERY:
+        st = ctp_decode_query_req(p->body, h->length, &query);
+        break;
+    case CTP_OP_BOOK:
+        st = ctp_decode_book_req(p->body, h->length, &book);
+        break;
+    case CTP_OP_ORDER:
+    case CTP_OP_CANCEL:
+        if (ctp_decode_u32_body(p->body, h->length, &value) < 0)
+            st = CTP_ST_BAD_REQUEST;
+        break;
+    default:
+        st = CTP_ST_BAD_REQUEST;
     }
-    if (st == CTP_ST_OK) st = session_authorize(&c->session, h->opcode);
-    if (st != CTP_ST_OK) return connbuf_tx_error(tx, h->request_id, st);
+    if (st == CTP_ST_OK)
+        st = session_authorize(&c->session, h->opcode);
+    if (st != CTP_ST_OK)
+        return connbuf_tx_error(tx, h->request_id, st);
 
     uint8_t payload[CTP_MAX_BODY - 2];
     int len = 0;
@@ -102,22 +138,27 @@ int b_dispatch(BConn *c, const ctp_packet_t *p)
             len = 4;
         }
         break;
-    case CTP_OP_HEARTBEAT: break;
-    case CTP_OP_LOGOUT: session_logout(&c->session); break;
+    case CTP_OP_HEARTBEAT:
+        break;
+    case CTP_OP_LOGOUT:
+        session_logout(&c->session);
+        break;
     case CTP_OP_TRAINS:
         st = map_status(trains(&timetable, payload, sizeof payload, &len));
         break;
     case CTP_OP_QUERY:
-        st = map_status(ticket_query(query.date, query.train_id, query.from, query.to, query.cls, &remaining));
+        st = map_status(
+            ticket_query(query.date, query.train_id, query.from, query.to, query.cls, &remaining));
         if (st == CTP_ST_OK)
-            len = ctp_encode_query_res(payload, sizeof payload, query.train_id, remaining, TICKET_SEAT_COUNT);
+            len = ctp_encode_query_res(payload, sizeof payload, query.train_id, remaining,
+                                       TICKET_SEAT_COUNT);
         break;
     case CTP_OP_BOOK: {
         TicketSeat seat;
         st = map_status(ticket_book(user, book.date, book.train_id, book.from, book.to, book.cls,
-                                   book.qty, book.seat_pref, &id, &seat, &remaining));
+                                    book.qty, book.seat_pref, &id, &seat, &remaining));
         if (st == CTP_ST_OK) {
-            ctp_booked_seat_t result = {.order_id=id, .seat=wire_seat(seat)};
+            ctp_booked_seat_t result = {.order_id = id, .seat = wire_seat(seat)};
             len = ctp_encode_book_res(payload, sizeof payload, remaining, &result, 1);
         } else if (st == CTP_ST_SOLD_OUT) {
             ctp_put_u32(payload, remaining);
@@ -137,9 +178,11 @@ int b_dispatch(BConn *c, const ctp_packet_t *p)
         st = map_status(orders(user, value, payload, sizeof payload, &len));
         break;
     }
-    if (st == CTP_ST_BAD_REQUEST) return connbuf_tx_error(tx, h->request_id, st);
-    if (len < 0) return connbuf_tx_error(tx, h->request_id, CTP_ST_INTERNAL);
-    log_debug(h->request_id, "%s account=%u -> %s", ctp_opcode_name(h->opcode),
-              c->session.user_id, ctp_status_name(st));
+    if (st == CTP_ST_BAD_REQUEST)
+        return connbuf_tx_error(tx, h->request_id, st);
+    if (len < 0)
+        return connbuf_tx_error(tx, h->request_id, CTP_ST_INTERNAL);
+    log_debug(h->request_id, "%s account=%u -> %s", ctp_opcode_name(h->opcode), c->session.user_id,
+              ctp_status_name(st));
     return connbuf_tx_response(tx, h->request_id, st, payload, (size_t)len);
 }
