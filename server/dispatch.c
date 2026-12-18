@@ -3,6 +3,7 @@
 #include "ticket.h"
 #include "logger.h"
 
+/* 將票務結果轉成 CTP 的回應狀態碼。 */
 static ctp_status_t map_status(TicketStatus status)
 {
     switch (status) {
@@ -29,11 +30,13 @@ static ctp_status_t map_status(TicketStatus status)
     }
 }
 
+/* 將票務內部的座位欄位映射到 CTP 回應格式。 */
 static ctp_seat_t wire_seat(TicketSeat seat)
 {
     return (ctp_seat_t){.car = seat.car, .row = seat.row, .seat = seat.seat, .cls = seat.class_id};
 }
 
+/* 查詢指定日期與區間的班次，附上可查詢的販售日期範圍。 */
 static TicketStatus trains(const ctp_trains_req_t *req, uint8_t *out, size_t cap, int *len)
 {
     TicketTrain rows[TICKET_TRAIN_COUNT];
@@ -58,6 +61,7 @@ static TicketStatus trains(const ctp_trains_req_t *req, uint8_t *out, size_t cap
     return T_OK;
 }
 
+/* 依帳號與日期查詢訂單，結果上限同時受票務與 CTP 容量限制。 */
 static TicketStatus orders(uint32_t user, uint32_t date, uint8_t *out, size_t cap, int *len)
 {
     enum { limit = TICKET_ORDER_MAX < CTP_ORDERS_MAX ? TICKET_ORDER_MAX : CTP_ORDERS_MAX };
@@ -88,6 +92,7 @@ static TicketStatus orders(uint32_t user, uint32_t date, uint8_t *out, size_t ca
     return T_OK;
 }
 
+/* 處理完整 CTP 請求，將回應排到同一連線的傳送緩衝。 */
 int b_dispatch(BConn *c, const ctp_packet_t *p)
 {
     const ctp_header_t *h = &p->hdr;
@@ -96,6 +101,7 @@ int b_dispatch(BConn *c, const ctp_packet_t *p)
     ctp_query_req_t query;
     ctp_book_req_t book;
     uint32_t value = 0, remaining = 0, id = 0;
+    /* 先解碼請求並檢查 Session 權限，再呼叫對應功能。 */
     ctp_status_t st = CTP_ST_OK;
     switch (h->opcode) {
     case CTP_OP_LOGIN:
@@ -127,6 +133,7 @@ int b_dispatch(BConn *c, const ctp_packet_t *p)
     if (st != CTP_ST_OK)
         return connbuf_tx_error(tx, h->request_id, st);
 
+    /* 預留兩個位元組放狀態碼，其餘空間放編碼後的業務結果。 */
     uint8_t payload[CTP_MAX_BODY - 2];
     int len = 0;
     uint32_t user = c->session.user_id;
@@ -178,6 +185,7 @@ int b_dispatch(BConn *c, const ctp_packet_t *p)
         st = map_status(orders(user, value, payload, sizeof payload, &len));
         break;
     }
+    /* 沿用請求 ID 回傳錯誤或正常回應，讓用戶端配對。 */
     if (st == CTP_ST_BAD_REQUEST)
         return connbuf_tx_error(tx, h->request_id, st);
     if (len < 0)

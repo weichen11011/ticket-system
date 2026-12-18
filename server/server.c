@@ -8,6 +8,7 @@
 #include <signal.h>
 #include <string.h>
 #include <unistd.h>
+/* 解析整數參數，拒絕超出範圍或含多餘字元的輸入。 */
 static long number(const char *s, long lo, long hi)
 {
     char *e;
@@ -17,6 +18,7 @@ static long number(const char *s, long lo, long hi)
 }
 int main(int argc, char **argv)
 {
+    /* 命令列選項可覆寫以下啟動預設值。 */
     BConfig cfg = {.sale_date = TICKET_DEFAULT_DATE,
                    .ip = "127.0.0.1",
                    .orders = "orders.log",
@@ -28,6 +30,7 @@ int main(int argc, char **argv)
     int opt;
     long v;
     log_level_t level = LV_INFO;
+    /* 先驗證連接埠、Worker 數、逾時與販售日期，再啟動服務。 */
     while ((opt = getopt(argc, argv, "p:w:t:i:s:b:a:o:m:d:rvh")) != -1) {
         switch (opt) {
         case 'p':
@@ -90,6 +93,7 @@ int main(int argc, char **argv)
     }
     if (optind != argc)
         goto usage;
+    /* 啟動 Master 前先準備日誌與帳號資料，供子行程繼承。 */
     if (log_init("master", NULL, level) < 0)
         return 1;
     signal(SIGPIPE, SIG_IGN);
@@ -97,6 +101,7 @@ int main(int argc, char **argv)
         log_error(0, "account file failed");
         return 1;
     }
+    /* 建立共用監聽 Socket，交由 Master 管理後續行程與關機。 */
     int fd = nu_listen_tcp(cfg.ip, cfg.port, 2048, 1);
     if (fd < 0) {
         perror("listen");

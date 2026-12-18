@@ -9,16 +9,19 @@
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
+/* epoll 的前兩個事件標籤保留給監聽與訊號，其餘對應連線槽。 */
 #define LISTENER 0u
 #define SIGNAL_FD 1u
 #define FIRST_CONN 2u
 #define EVENTS 64
 
+/* 每個 Worker 各自管理 epoll、連線槽與排空期限。 */
 typedef struct {
     int ep, listener, sfd, count, registered, draining;
     uint64_t deadline;
     BConn *c;
 } Worker;
+/* 註冊或移除共用 listener，以 EPOLLEXCLUSIVE 減少同時喚醒。 */
 static int listener_set(Worker *w, int enable)
 {
     if (enable == w->registered)
@@ -30,6 +33,7 @@ static int listener_set(Worker *w, int enable)
     w->registered = enable;
     return 0;
 }
+/* 回收連線槽。若曾因滿載暫停接入，在空出位置後恢復監聽。 */
 static void close_conn(Worker *w, unsigned i, const char *why)
 {
     BConn *c = &w->c[i];
@@ -46,6 +50,7 @@ static void close_conn(Worker *w, unsigned i, const char *why)
         w->deadline = nu_now_ms();
     }
 }
+/* 有待送資料才監看 EPOLLOUT，排空時停止讀取新的請求。 */
 static int update(Worker *w, unsigned i)
 {
     BConn *c = &w->c[i];
@@ -62,6 +67,7 @@ static int update(Worker *w, unsigned i)
     c->registered_events = events;
     return 0;
 }
+/* 送出排隊的回應，依實際寫入進展更新逾時計時。 */
 static int flush(Worker *w, unsigned i)
 {
     BConn *c = &w->c[i];
@@ -85,6 +91,7 @@ static int flush(Worker *w, unsigned i)
     }
     return 0;
 }
+/* 讀入 TCP 資料並組成完整 CTP 封包，再分派或排入錯誤回應。 */
 static void readable(Worker *w, unsigned i)
 {
     BConn *c =
@@ -123,6 +130,7 @@ static void readable(Worker *w, unsigned i)
             break;
     }
 }
+/* 批次接入 Socket，初始化各連線的緩衝與登入狀態。 */
 static void accept_new(Worker *w)
 { /* One bounded accept batch reduces worker monopolization. Full workers remove listener instead of stealing connections. */
     for (int n = 0; n < 16 && w->count < B_MAX_CONN; n++) {
@@ -165,6 +173,7 @@ static void accept_new(Worker *w)
         w->deadline = nu_now_ms();
     }
 }
+/* 停止接入，並在期限內送完既有連線已排隊的回應。 */
 static void drain(Worker *w)
 {
     if (w->draining)
@@ -178,6 +187,7 @@ static void drain(Worker *w)
             (void)flush(w, i);
         }
 }
+/* 每個 Worker 在自己的事件迴圈中處理 I/O、逾時與關機。 */
 int b_worker(int listener, const BConfig *cfg, int index, int admin_fd)
 {
     char role[32];
@@ -196,6 +206,7 @@ int b_worker(int listener, const BConfig *cfg, int index, int admin_fd)
     sigaddset(&mask, SIGTERM);
     if (sigprocmask(SIG_BLOCK, &mask, NULL) < 0)
         goto out;
+    /* 讓關機訊號與監聽 Socket 由同一個 epoll 監看。 */
     w.sfd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
     w.ep = epoll_create1(EPOLL_CLOEXEC);
     if (w.sfd < 0 || w.ep < 0)
@@ -224,6 +235,7 @@ int b_worker(int listener, const BConfig *cfg, int index, int admin_fd)
                 drain(&w);
             }
         for (int j = 0; j < n; j++) {
+            /* 服務現有連線的讀寫，並在對端關閉後清理連線槽。 */
             unsigned tag = ev[j].data.u32;
             if (tag < FIRST_CONN || tag >= FIRST_CONN + B_MAX_CONN)
                 continue;
@@ -247,6 +259,7 @@ int b_worker(int listener, const BConfig *cfg, int index, int admin_fd)
         for (int j = 0; j < n; j++)
             if (ev[j].data.u32 == LISTENER && !w.draining && w.registered)
                 accept_new(&w);
+        /* 每秒檢查逾時，記錄連線數並更新選用的管理快照。 */
         uint64_t now = nu_now_ms();
         if (now - last >= 1000) {
             for (unsigned i = 0; i < B_MAX_CONN; i++)
@@ -264,6 +277,7 @@ int b_worker(int listener, const BConfig *cfg, int index, int admin_fd)
             break;
     }
     rc = 0;
+/* 啟動失敗、排空完成或逾期退出都在此釋放 Worker 資源。 */
 out:
     if (w.c) {
         for (unsigned i = 0; i < B_MAX_CONN; i++)

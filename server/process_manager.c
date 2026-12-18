@@ -10,6 +10,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <time.h>
+/* 啟動指定槽位的 Worker，並在子行程關閉 Master 專用的 signalfd。 */
 static pid_t spawn(int listener, int sfd, const BConfig *cfg, int index, int admin_fd)
 {
     pid_t p = fork();
@@ -21,6 +22,7 @@ static pid_t spawn(int listener, int sfd, const BConfig *cfg, int index, int adm
         log_info(0, "worker slot=%d pid=%ld", index + 1, (long)p);
     return p;
 }
+/* Worker 異常退出後，短暫試取共享鎖，判斷是否允許補建。 */
 static int lock_healthy(void)
 { /* Probe, never blindly post a lock after a crash. */
     struct timespec t;
@@ -39,6 +41,7 @@ static int lock_healthy(void)
         return 0;
     return sem_post(&shared->lock) == 0;
 }
+/* 逾期時送出 SIGKILL，並等待核心交回子行程的退出狀態。 */
 static void force_reap(pid_t p)
 {
     if (p <= 0)
@@ -47,6 +50,7 @@ static void force_reap(pid_t p)
     while (waitpid(p, NULL, 0) < 0 && errno == EINTR) {
     }
 }
+/* 先通知 Worker 排空回應，期限到後強制回收。 */
 static void stop_workers(pid_t *p, int n)
 {
     for (int i = 0; i < n; i++)
@@ -75,11 +79,13 @@ static void stop_workers(pid_t *p, int n)
             p[i] = 0;
         }
 }
+/* Master 建立共享資源、監看子行程並協調關機。 */
 int b_master(int listener, const BConfig *cfg)
 {
     pid_t workers[B_MAX_WORKERS] = {0}, writer = -1;
     int sfd = -1, admin_fd = -1, ipc = 0, rc = 1, stop = 0;
     sigset_t mask;
+    /* 在 fork 前封鎖指定訊號，讓 Master 透過 signalfd 讀取。 */
     sigemptyset(&mask);
     sigaddset(&mask, SIGINT);
     sigaddset(&mask, SIGTERM);
@@ -89,6 +95,7 @@ int b_master(int listener, const BConfig *cfg)
     sfd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
     if (sfd < 0)
         goto done;
+    /* 依販售日期建立票務 IPC，再依選項啟用管理快照。 */
     if (ipc_init_date(cfg->sale_date) < 0) {
         log_error(0, "ipc_init failed errno=%d", errno);
         goto done;
@@ -108,6 +115,7 @@ int b_master(int listener, const BConfig *cfg)
         goto done;
     }
     log_info(0, "writer pid=%ld", (long)writer);
+    /* 全部 Worker 建立後才輸出 READY，供啟動腳本判斷。 */
     for (int i = 0; i < cfg->workers; i++) {
         workers[i] = spawn(listener, sfd, cfg, i, admin_fd);
         if (workers[i] < 0)
@@ -119,6 +127,7 @@ int b_master(int listener, const BConfig *cfg)
     fflush(stdout);
     rc = 0;
     uint64_t last_admin = 0;
+    /* 等待子行程或關機訊號。有啟用管理模式時定期更新快照。 */
     while (!stop) {
         if (admin_fd >= 0) {
             uint64_t now = nu_now_ms();
@@ -160,6 +169,7 @@ int b_master(int listener, const BConfig *cfg)
             rc = 1;
             break;
         }
+        /* 逐槽回收已退出的 Worker。共享鎖可用時，在相同槽位補建。 */
         for (int i = 0; i < cfg->workers; i++) {
             pid_t p = workers[i];
             if (p <= 0)
@@ -184,6 +194,7 @@ int b_master(int listener, const BConfig *cfg)
             log_info(0, "respawn old=%ld new=%ld", (long)p, (long)workers[i]);
         }
     }
+/* 先回收 Worker，再停止訂單寫入行程，最後移除管理快照與 IPC。 */
 done:
     close(listener);
     stop_workers(workers, cfg->workers);

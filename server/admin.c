@@ -11,6 +11,7 @@
 #define ADMIN_ORDER_LIMIT 20
 #define ADMIN_NAME_SIZE 32
 
+/* 先寫入僅擁有者可讀寫的暫存檔，避免公開寫到一半的快照。 */
 static FILE *snapshot_open(int dir, const char *name, char temp[ADMIN_NAME_SIZE])
 {
     snprintf(temp, ADMIN_NAME_SIZE, ".%s.tmp", name);
@@ -23,6 +24,7 @@ static FILE *snapshot_open(int dir, const char *name, char temp[ADMIN_NAME_SIZE]
     return file;
 }
 
+/* 寫完後以重新命名發布快照。若寫入或發布失敗，就移除暫存檔。 */
 static void snapshot_publish(int dir, const char *name, const char *temp, FILE *file)
 {
     int failed = ferror(file);
@@ -31,6 +33,7 @@ static void snapshot_publish(int dir, const char *name, const char *temp, FILE *
     unlinkat(dir, temp, 0);
 }
 
+/* 建立僅擁有者可存取的快照目錄，保留目錄描述元供後續操作。 */
 int b_admin_open(const char *directory)
 {
     if (mkdir(directory, 0700) < 0)
@@ -53,6 +56,7 @@ int b_admin_open(const char *directory)
     return -1;
 }
 
+/* 關機時移除 Master 與 Worker 的快照與暫存檔。 */
 void b_admin_close(int fd, const char *directory, int workers)
 {
     unlinkat(fd, "server.tsv", 0);
@@ -68,6 +72,7 @@ void b_admin_close(int fd, const char *directory, int workers)
     rmdir(directory);
 }
 
+/* 從共享記憶體複製票務快照，釋放共享鎖後才寫檔。 */
 void b_admin_server(int fd, const pid_t *workers, int count, uint32_t sale_date)
 {
     uint8_t seats[TICKET_TRAIN_COUNT][TICKET_SEAT_COUNT];
@@ -83,6 +88,7 @@ void b_admin_server(int fd, const pid_t *workers, int count, uint32_t sale_date)
         tx_unlock();
     }
 
+    /* 共享鎖忙碌時仍發布 Worker PID 與販售日期，略過這輪票務資料。 */
     char temp[ADMIN_NAME_SIZE];
     FILE *file = snapshot_open(fd, "server.tsv", temp);
     if (!file)
@@ -112,6 +118,7 @@ void b_admin_server(int fd, const pid_t *workers, int count, uint32_t sale_date)
     snapshot_publish(fd, "server.tsv", temp, file);
 }
 
+/* 匯出連線與閒置秒數，寫出前替換使用者名稱中的控制字元。 */
 void b_admin_worker(int fd, int index, const BConn *connections, uint64_t now)
 {
     char name[ADMIN_NAME_SIZE], temp[ADMIN_NAME_SIZE];
