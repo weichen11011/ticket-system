@@ -67,6 +67,8 @@ typedef struct {
     char error[256];
 } JournalStats;
 int journal_open(const char *path, int reset, JournalStats *st);
+/* Cuts a half-written last line, as at startup; run before restarting a writer. */
+int journal_repair(int journal_fd);
 /* Forks the order writer. It appends from event_done onwards, so a restarted
  * writer continues where the previous one stopped. */
 pid_t writer_start(int journal_fd);

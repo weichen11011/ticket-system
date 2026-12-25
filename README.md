@@ -435,6 +435,13 @@ queue names of masters that no longer run, and waits up to 3 s for the journal l
 of the master a new server can start on the same port straight away with every order
 (`tests/test_recovery.py`).
 
+#### When the writer dies
+
+The master starts a new writer. Unwritten events are still in shared memory, and the new writer continues
+from `event_done`, the last batch the old one finished. A batch the old writer wrote but did not mark done
+is written again, and replay applies it once. Before the restart the master cuts a half-written last line.
+More than 5 writer deaths within 10 s stop the service.
+
 ### Acceptance checks
 
 - 50 accounts book the full route on one train; all succeed and the 51st gets `SOLD_OUT`.

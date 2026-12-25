@@ -141,6 +141,13 @@ static int trim_partial_tail(int fd, JournalStats *st)
     return 0;
 }
 
+int journal_repair(int fd)
+{
+    JournalStats st;
+    memset(&st, 0, sizeof st);
+    return trim_partial_tail(fd, &st);
+}
+
 static int replay(int fd, const char *path, JournalStats *st)
 {
     int copy = dup(fd);

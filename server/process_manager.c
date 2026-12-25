@@ -11,6 +11,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <time.h>
+#define WRITER_RESTART_MAX 5
+#define WRITER_RESTART_WINDOW_MS 10000u
 /* 啟動指定槽位的 Worker，並在子行程關閉 Master 專用的 signalfd。 */
 static pid_t spawn(int listener, int sfd, int journal, const BConfig *cfg, int index, int admin_fd)
 {
@@ -147,7 +149,8 @@ int b_master(int listener, const BConfig *cfg)
     printf("READY %u\n", cfg->port);
     fflush(stdout);
     rc = 0;
-    uint64_t last_admin = 0;
+    uint64_t last_admin = 0, writer_window = 0;
+    int writer_restarts = 0;
     /* 等待子行程或關機訊號。有啟用管理模式時定期更新快照。 */
     while (!stop) {
         if (admin_fd >= 0) {
@@ -185,10 +188,37 @@ int b_master(int listener, const BConfig *cfg)
         int status;
         pid_t rwriter = waitpid(writer, &status, WNOHANG);
         if (rwriter == writer) {
-            log_error(0, "writer died; stopping service");
+            /* 未寫入的事件仍在共享記憶體，新的 Writer 從 event_done 接著寫；
+             * 重複寫入的最後一批由重播規則處理。短時間內反覆死亡就停止服務。 */
+            uint64_t now = nu_now_ms();
+            if (now - writer_window >= WRITER_RESTART_WINDOW_MS) {
+                writer_window = now;
+                writer_restarts = 0;
+            }
             writer = -1;
-            rc = 1;
-            break;
+            if (++writer_restarts > WRITER_RESTART_MAX) {
+                log_error(0, "writer died %d times in %u ms; stopping service", writer_restarts,
+                          WRITER_RESTART_WINDOW_MS);
+                rc = 1;
+                break;
+            }
+            if (!lock_healthy()) {
+                log_error(0, "writer died holding the lock; controlled stop, restart required");
+                rc = 1;
+                break;
+            }
+            if (journal_repair(journal) < 0) {
+                log_error(0, "order log repair failed errno=%d", errno);
+                rc = 1;
+                break;
+            }
+            writer = writer_start(journal);
+            if (writer <= 0) {
+                log_error(0, "writer restart failed");
+                rc = 1;
+                break;
+            }
+            log_warn(0, "writer died (status=%d); restarted pid=%ld", status, (long)writer);
         }
         /* 逐槽回收已退出的 Worker。共享鎖可用時，在相同槽位補建。 */
         for (int i = 0; i < cfg->workers; i++) {
