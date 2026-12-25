@@ -30,24 +30,19 @@ static pid_t spawn(int listener, int sfd, int journal, const BConfig *cfg, int i
         log_info(0, "worker slot=%d pid=%ld", index + 1, (long)p);
     return p;
 }
-/* Worker 異常退出後，短暫試取共享鎖，判斷是否允許補建。 */
+/* 子行程異常退出後確認共享鎖可用。持鎖者死亡時 tx_lock() 會撤銷未完成的交易並修復；
+ * 只有修復失敗（ENOTRECOVERABLE）或鎖持續忙碌時才回報不健康。 */
 static int lock_healthy(void)
-{ /* Probe, never blindly post a lock after a crash. */
-    struct timespec t;
-    if (clock_gettime(CLOCK_REALTIME, &t) < 0)
-        return 0;
-    t.tv_nsec += 100000000;
-    if (t.tv_nsec >= 1000000000) {
-        t.tv_sec++;
-        t.tv_nsec -= 1000000000;
+{
+    for (int i = 0; i < 5; i++) {
+        if (tx_lock() == 0) {
+            tx_unlock();
+            return 1;
+        }
+        if (errno != ETIMEDOUT)
+            return 0;
     }
-    int r;
-    do {
-        r = sem_timedwait(&shared->lock, &t);
-    } while (r < 0 && errno == EINTR);
-    if (r < 0)
-        return 0;
-    return sem_post(&shared->lock) == 0;
+    return 0;
 }
 /* 逾期時送出 SIGKILL，並等待核心交回子行程的退出狀態。 */
 static void force_reap(pid_t p)
@@ -203,7 +198,7 @@ int b_master(int listener, const BConfig *cfg)
                 break;
             }
             if (!lock_healthy()) {
-                log_error(0, "writer died holding the lock; controlled stop, restart required");
+                log_error(0, "ticket lock unusable after the writer died; controlled stop");
                 rc = 1;
                 break;
             }
@@ -231,7 +226,7 @@ int b_master(int listener, const BConfig *cfg)
             workers[i] = 0;
             log_warn(0, "worker died pid=%ld slot=%d", (long)p, i + 1);
             if (!lock_healthy()) {
-                log_error(0, "possible semaphore owner death; controlled stop, restart required");
+                log_error(0, "ticket lock unusable after a worker died; controlled stop");
                 rc = 1;
                 stop = 1;
                 break;

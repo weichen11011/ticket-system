@@ -7,7 +7,7 @@ race for the same train, no seat is oversold and no seat is assigned twice.
 
 - **Server**: a master process with prefork workers. Each worker uses epoll to handle up to 256
   non-blocking connections, with up to 64 workers.
-- **IPC**: POSIX shared memory and a semaphore hold the seats and orders. A POSIX message queue tells the
+- **IPC**: POSIX shared memory and a robust process-shared mutex hold the seats and orders. A POSIX message queue tells the
   order writer to append to the order log.
 - **Protocol**: our own CTP v2 (16-byte header, body up to 4 KiB, CRC32). See
   [docs/protocol.md](docs/protocol.md).
@@ -45,7 +45,7 @@ One server can keep up to **16,384** logged-in connections open at the same time
    and uses D's connbuf to cut complete packets out of the byte stream.
 3. dispatch checks the body format (`BAD_REQUEST`), then the login state (`AUTH_REQUIRED`), and then calls
    C's ticket functions.
-4. Under the semaphore, a ticket function finds a seat, creates the order and marks the legs in one step.
+4. Under the ticket lock, a ticket function finds a seat, creates the order and marks the legs in one step.
    After releasing the lock it notifies the message queue.
 5. The order writer reads the journal in shared memory and appends each BOOK / CANCEL to `orders.log` in
    order, so file I/O never slows down a worker.
@@ -149,7 +149,7 @@ this with a separate script in which every connection logs in and sends a HEARTB
 |---|---|---|
 | A | CLI client, GTK client, stress tester, latency and throughput, heartbeat and auto-reconnect | `client/` |
 | B | Master / worker, epoll event loop, timeout sweep, respawn and shutdown, admin snapshots | `server/`, `tools/` |
-| C | Shared memory, semaphore, ticket rules, message queue and order writer | `service/` |
+| C | Shared memory, ticket lock, ticket rules, message queue and order writer | `service/` |
 | D | CTP protocol, CRC32, receive/send buffer state machine, login and sessions, socket helpers, logging, Makefile | `lib/`, `include/` |
 
 ## Clients and stress testing (A)
@@ -278,7 +278,7 @@ consistency and the order log. It lives in `service/` and gives the server worke
 
 | **Module** | **Contents** | **Main users** |
 | --- | --- | --- |
-| IPC | Creating, managing and cleaning up POSIX shared memory, the semaphore and the message queue | B, C |
+| IPC | Creating, managing and cleaning up POSIX shared memory, the ticket lock and the message queue | B, C |
 | Ticket | Train schedule, segment seat stock, automatic seat assignment and per-account order state | B, C |
 | Transaction | TRAINS / QUERY / BOOK / CANCEL / ORDER transactions and consistency | B |
 | Order Writer | Receives notifications, reads the journal and writes order events to a file | C |
@@ -286,12 +286,13 @@ consistency and the order log. It lives in `service/` and gives the server worke
 ### IPC design
 
 - **POSIX shared memory**: every worker shares the seat stock, order state and transaction records.
-- **POSIX semaphore**: one global lock guards the critical section of every ticket transaction, so there
-  are no race conditions.
+- **Robust mutex**: one process-shared `pthread_mutex_t` with `PTHREAD_MUTEX_ROBUST` guards the critical
+  section of every ticket transaction, so there are no race conditions. If a process dies holding it, the
+  next one to lock it gets `EOWNERDEAD` and repairs the state (see "When a process dies holding the lock").
 - **POSIX message queue**: carries non-blocking notifications; the order writer writes the file
   asynchronously.
 - **Shared memory journal**: stores transaction events, so none are lost when the message queue is full.
-- **Lock timeout**: `sem_timedwait()` waits at most 20 ms for the lock and returns `BUSY` on timeout.
+- **Lock timeout**: `pthread_mutex_timedlock()` waits at most 20 ms for the lock and returns `BUSY` on timeout.
 
 ### Trains and seats
 
@@ -348,7 +349,7 @@ Hsinchu–Chiayi cannot.
 | CANCEL | Checks the order's owner and state, then frees its legs |
 | ORDER | The account's order history, including cancelled orders, newest 204 at most |
 
-Ticket transactions guard the shared state with the semaphore and keep these rules:
+Ticket transactions guard the shared state with the ticket lock and keep these rules:
 
 - Each leg of each train carries at most 50 passengers.
 - No seat has two active orders whose legs overlap.
@@ -361,7 +362,7 @@ Ticket transactions guard the shared state with the semaphore and keep these rul
 - A date or train that does not exist returns `NOT_FOUND`.
 - An invalid route or wrong direction returns `INVALID_ROUTE`.
 - Business class and buying several tickets at once return `NOT_SUPPORTED`.
-- A semaphore wait that times out returns `BUSY`.
+- A lock wait that times out returns `BUSY`.
 
 ### Order table and journal capacity
 
@@ -442,6 +443,17 @@ from `event_done`, the last batch the old one finished. A batch the old writer w
 is written again, and replay applies it once. Before the restart the master cuts a half-written last line.
 More than 5 writer deaths within 10 s stop the service.
 
+#### When a process dies holding the lock
+
+BOOK and CANCEL fill an undo record in shared memory before they change anything: the order counters, the
+event count and a copy of every order slot they are about to write. If the lock owner dies with the record
+active, the next process to lock gets `EOWNERDEAD`, restores what was saved, rebuilds the seat map from the
+active orders and marks the mutex consistent, then carries on. A transaction that had already finished is
+kept. Either way the client never got OK for a rolled-back one, and after reconnecting it checks ORDER
+first, so both outcomes are correct. The master no longer stops the service when a worker dies; it only
+stops if the lock cannot be recovered. `tests/demo.c` kills the lock owner after every step of BOOK and
+CANCEL and checks seats, orders and order IDs each time.
+
 ### Acceptance checks
 
 - 50 accounts book the full route on one train; all succeed and the 51st gets `SOLD_OUT`.
@@ -464,7 +476,7 @@ More than 5 writer deaths within 10 s stop the service.
 - Train 101 departs at 06:00 and arrives at 09:00.
 - Train 133 reaches its last station at minute 1500 (01:00 the next day).
 - Several processes booking segments at once never oversell any leg.
-- A semaphore wait that times out returns `BUSY`.
+- A lock wait that times out returns `BUSY`.
 - The message queue and the journal work with the order writer to write every order to the log.
 - A clean shutdown removes the IPC objects.
 

@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <stddef.h>
 #include <string.h>
+#include <unistd.h>
 int ticket_date_valid(uint32_t d)
 {
     unsigned y = d / 10000, m = d / 100 % 100, day = d % 100;
@@ -68,6 +69,77 @@ static Event record(const Order *o, int cancel)
 static int events_full(void)
 {
     return shared->event_count - shared->event_done >= EVENT_RING;
+}
+
+/* ---- Undo record (see Undo in ipc.h) ---- */
+
+int ticket_fault_step;
+#define FAULT(step)                                                                                \
+    do {                                                                                           \
+        if (ticket_fault_step == (step))                                                           \
+            _exit(77);                                                                             \
+    } while (0)
+
+/* Keeps the compiler from moving shared-memory stores across these points:
+ * a killed process leaves its stores in memory in program order. */
+static void fence(void)
+{
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+}
+
+/* Saves the counters a transaction may change, then marks it active. */
+static void tx_begin(void)
+{
+    Undo *u = &shared->undo;
+    u->count = shared->count;
+    u->next_id = shared->next_id;
+    u->cursor = shared->cursor;
+    u->event_count = shared->event_count;
+    u->saved = 0;
+    fence();
+    u->active = 1;
+    fence();
+}
+
+/* Saves a slot before the transaction writes to it. */
+static void tx_save(const Order *o)
+{
+    Undo *u = &shared->undo;
+    unsigned n = u->saved;
+    u->slot[n] = (unsigned)(o - shared->orders);
+    u->old[n] = *o;
+    fence();
+    u->saved = n + 1;
+    fence();
+}
+
+static void tx_end(void)
+{
+    fence();
+    shared->undo.active = 0;
+    fence();
+}
+
+void ticket_recover(void)
+{
+    Undo *u = &shared->undo;
+    if (u->active) {
+        for (unsigned n = u->saved; n > 0; n--)
+            shared->orders[u->slot[n - 1]] = u->old[n - 1];
+        shared->count = u->count;
+        shared->next_id = u->next_id;
+        shared->cursor = u->cursor;
+        shared->event_count = u->event_count;
+        u->active = 0;
+    }
+    /* The orders are the record; the seat map is derived from them. */
+    memset(shared->seats, 0, sizeof shared->seats);
+    for (unsigned i = 0; i < shared->count; i++) {
+        const Order *o = &shared->orders[i];
+        if (o->ticket.state == ORDER_ACTIVE && o->ticket.train_id >= 101 &&
+            o->ticket.train_id <= 134 && o->seat_index < STOCK)
+            shared->seats[o->ticket.train_id - 101][o->seat_index] |= o->legs;
+    }
 }
 
 /* Slot for a new order: unused slots first; once all are used, the next
@@ -169,19 +241,32 @@ TicketStatus ticket_book(uint32_t a, uint32_t d, uint32_t tr, uint32_t f, uint32
             s = T_SOLD_OUT;
         } else if (events_full()) {
             s = T_BUSY;
-        } else if (!(o = new_slot())) {
-            s = T_INTERNAL;
         } else {
-            if (++shared->next_id == 0) /* after 2^32 orders; 0 is never an ID */
-                shared->next_id = 1;
-            *id = shared->next_id;
-            *seat = (TicketSeat){1, i / 4 + 1, (char)('A' + i % 4), 1};
-            *o = (Order){.ticket = {*id, d, tr, f, t, ORDER_ACTIVE, *seat},
-                         .account = a,
-                         .seat_index = i,
-                         .legs = legs};
-            shared->seats[idx][i] |= legs;
-            e = record(o, 0);
+            tx_begin();
+            FAULT(1);
+            if (!(o = new_slot())) {
+                s = T_INTERNAL;
+            } else {
+                FAULT(2);
+                tx_save(o);
+                FAULT(3);
+                if (++shared->next_id == 0) /* after 2^32 orders; 0 is never an ID */
+                    shared->next_id = 1;
+                *id = shared->next_id;
+                FAULT(4);
+                *seat = (TicketSeat){1, i / 4 + 1, (char)('A' + i % 4), 1};
+                *o = (Order){.ticket = {*id, d, tr, f, t, ORDER_ACTIVE, *seat},
+                             .account = a,
+                             .seat_index = i,
+                             .legs = legs};
+                FAULT(5);
+                shared->seats[idx][i] |= legs;
+                FAULT(6);
+                e = record(o, 0);
+                FAULT(7);
+            }
+            tx_end();
+            FAULT(8);
         }
     }
     *r = available(idx, legs);
@@ -205,10 +290,19 @@ TicketStatus ticket_cancel(uint32_t a, uint32_t id, uint32_t *r)
             s = T_BUSY;
         } else {
             unsigned idx = o->ticket.train_id - 101;
+            tx_begin();
+            FAULT(11);
+            tx_save(o);
+            FAULT(12);
             shared->seats[idx][o->seat_index] &= (uint8_t)~o->legs;
+            FAULT(13);
             o->ticket.state = ORDER_CANCELLED;
-            *r = available(idx, o->legs);
+            FAULT(14);
             e = record(o, 1);
+            FAULT(15);
+            tx_end();
+            FAULT(16);
+            *r = available(idx, o->legs);
             s = T_OK;
         }
     }

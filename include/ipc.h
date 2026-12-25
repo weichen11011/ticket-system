@@ -1,6 +1,6 @@
 #ifndef IPC_H
 #define IPC_H
-#include <semaphore.h>
+#include <pthread.h>
 #include <mqueue.h>
 #include <stdint.h>
 #include <sys/types.h>
@@ -29,6 +29,21 @@ typedef struct {
     TicketOrder ticket;
 } Event;
 /*
+ * Undo record of the BOOK / CANCEL in progress. ticket.c fills it before it
+ * changes anything; if the lock owner dies with active set, the next locker
+ * restores the saved counters and slots (ticket_recover()) and rebuilds the
+ * seat map from the active orders. The client never got OK for a rolled-back
+ * transaction, and one that finished is kept: either way ORDER is right.
+ */
+#define TX_SLOTS 9u
+typedef struct {
+    unsigned active;
+    unsigned count, next_id, cursor, event_count;
+    unsigned saved; /* slots saved so far */
+    unsigned slot[TX_SLOTS];
+    Order old[TX_SLOTS];
+} Undo;
+/*
  * count: slots used so far (0..ORDER_SLOTS). next_id: last order ID handed out;
  * IDs only grow, and before slots are reused order N sits in orders[N-1].
  * cursor: where the search for a cancelled slot to reuse starts.
@@ -36,7 +51,9 @@ typedef struct {
  * event N lives in events[N % EVENT_RING].
  */
 typedef struct {
-    sem_t lock;
+    pthread_mutex_t lock; /* process-shared, robust */
+    Undo undo;
+    unsigned recoveries; /* times a dead owner's transaction was recovered */
     uint32_t date;
     uint8_t seats[TICKET_TRAIN_COUNT][STOCK];
     unsigned count, next_id, cursor, event_count, event_done;
@@ -50,8 +67,18 @@ int ipc_init_date(uint32_t date);
 void ipc_cleanup(void);
 /* Unlinks the shared memory and queue of servers whose Master no longer runs. */
 void ipc_remove_stale(void);
+/* 0 on success. -1 with errno ETIMEDOUT after 20 ms (or if this thread
+ * already holds it), or ENOTRECOVERABLE. Recovers a dead owner's state. */
 int tx_lock(void);
+/* Like tx_lock() but does not wait: -1 with errno EBUSY when held. */
+int tx_trylock(void);
 void tx_unlock(void);
+/* Rolls back the transaction a dead lock owner left behind and rebuilds the
+ * seat map. Called by tx_lock() on EOWNERDEAD, with the lock held. */
+void ticket_recover(void);
+/* Tests only: when nonzero, BOOK / CANCEL _exit(77) at that step while
+ * holding the lock (steps 1-8 BOOK, 11-16 CANCEL). */
+extern int ticket_fault_step;
 /*
  * Order journal (orders.log). journal_open() runs after ipc_init_date() and
  * before any fork: it opens the file for appending and takes an exclusive
