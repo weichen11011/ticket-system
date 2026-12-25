@@ -11,6 +11,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <time.h>
+_Static_assert(SEC_MAX_ACCOUNTS == TICKET_ACCOUNT_MAX, "ticket index must cover every account");
 #define WRITER_RESTART_MAX 5
 #define WRITER_RESTART_WINDOW_MS 10000u
 /* 啟動指定槽位的 Worker，並在子行程關閉 Master 專用的 signalfd。 */

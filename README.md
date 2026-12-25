@@ -420,7 +420,7 @@ and the next order ID. `-c` empties the file instead.
 | A broken line in the middle | Refuses to start and prints `orders.log:<line>: <reason>`; the file is not changed |
 | The same event appears twice (a writer wrote a batch again) | Applied once, by order ID and type |
 | Lines for another sale date | Seats are not restored, but their order IDs count, so new IDs never repeat |
-| A BOOK that overlaps an active order, a CANCEL without its BOOK, or one that does not match it | Refuses to start |
+| A BOOK that overlaps an active order or gives an account a second active order on one train, a CANCEL without its BOOK, or one that does not match it | Refuses to start |
 
 After replay the master rebuilds the seat map from the active orders and refuses to start if two active
 orders overlap. Account IDs are the line numbers of the `-a` account file, so only append accounts to it:
