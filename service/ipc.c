@@ -2,13 +2,53 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <limits.h>
+#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 Shared *shared;
 mqd_t queue = (mqd_t)-1;
 static char sn[64], qn[64];
 int ipc_init(void)
 {
     return ipc_init_date(TICKET_DEFAULT_DATE);
+}
+/*
+ * Names are /ticket_shm_<master pid> and /ticket_mq_<master pid>. A server
+ * killed with SIGKILL never unlinks them; remove those whose Master is gone.
+ * Processes still mapping them keep their copy until they exit.
+ */
+static void remove_stale(const char *dir, const char *prefix, int queue_name)
+{
+    DIR *d = opendir(dir);
+    if (!d)
+        return;
+    size_t len = strlen(prefix);
+    for (struct dirent *e; (e = readdir(d));) {
+        if (strncmp(e->d_name, prefix, len))
+            continue;
+        char *end;
+        long pid = strtol(e->d_name + len, &end, 10);
+        if (*end || pid <= 0 || pid == (long)getpid())
+            continue;
+        if (kill((pid_t)pid, 0) == 0 || errno != ESRCH)
+            continue; /* still running, or not ours to judge */
+        char name[NAME_MAX + 2];
+        snprintf(name, sizeof name, "/%s", e->d_name);
+        if (queue_name)
+            mq_unlink(name);
+        else
+            shm_unlink(name);
+    }
+    closedir(d);
+}
+void ipc_remove_stale(void)
+{
+    remove_stale("/dev/shm", "ticket_shm_", 0);
+    remove_stale("/dev/mqueue", "ticket_mq_", 1);
 }
 int ipc_init_date(uint32_t date)
 {

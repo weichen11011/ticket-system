@@ -23,6 +23,8 @@
 
 #define WRITE_BATCH 256u
 #define LINE_MAX_LEN 96u
+#define ORPHAN_IDLE_MS 300u
+#define LOCK_WAIT_MS 3000u
 
 void publish(Event e)
 {
@@ -213,7 +215,14 @@ int journal_open(const char *path, int reset, JournalStats *st)
         return -1;
     }
     /* One server per journal: a second one would interleave its lines with ours. */
-    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+    /* A crashed server's writer may still be finishing its last lines: wait a little. */
+    int locked;
+    struct timespec pause = {0, 20000000};
+    for (unsigned waited = 0; (locked = flock(fd, LOCK_EX | LOCK_NB)) < 0 && errno == EWOULDBLOCK &&
+                              waited < LOCK_WAIT_MS;
+         waited += 20)
+        nanosleep(&pause, NULL);
+    if (locked < 0) {
         if (errno == EWOULDBLOCK)
             fail(st, "%s is in use by another server", path);
         else
@@ -294,14 +303,34 @@ pid_t writer_start(int fd)
 {
     if (fd < 0 || !shared)
         return -1;
+    pid_t parent = getpid();
     pid_t p = fork();
     if (p != 0)
         return p;
     Event e;
     struct timespec delay = {0, 1000000};
     unsigned cursor = shared->event_done; /* a restarted writer picks up where the last stopped */
+    unsigned idle_ms = 0, seen = shared->event_count;
     int failed = 0;
     for (;;) {
+        /* The Master is gone: its Workers got SIGTERM and stop taking requests.
+         * Keep writing until no new event has come for ORPHAN_IDLE_MS, then exit,
+         * which also releases the journal lock for the next server. */
+        if (getppid() != parent) {
+            if (drain(fd, &cursor) < 0) {
+                failed = 1;
+                break;
+            }
+            unsigned now = shared->event_count;
+            if (now != seen || cursor != now) {
+                seen = now;
+                idle_ms = 0;
+            } else if (++idle_ms >= ORPHAN_IDLE_MS) {
+                break;
+            }
+            nanosleep(&delay, NULL);
+            continue;
+        }
         ssize_t n = mq_receive(queue, (char *)&e, sizeof e, NULL);
         if (n < 0 && errno != EAGAIN && errno != EINTR) {
             failed = 1;

@@ -6,6 +6,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
+#include <sys/prctl.h>
 #include <sys/signalfd.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -13,8 +14,12 @@
 /* 啟動指定槽位的 Worker，並在子行程關閉 Master 專用的 signalfd。 */
 static pid_t spawn(int listener, int sfd, int journal, const BConfig *cfg, int index, int admin_fd)
 {
+    pid_t master = getpid();
     pid_t p = fork();
     if (p == 0) {
+        /* Master 死亡時收到 SIGTERM（已封鎖，由 signalfd 讀取），照一般關機流程排空。 */
+        if (prctl(PR_SET_PDEATHSIG, SIGTERM) < 0 || getppid() != master)
+            (void)kill(getpid(), SIGTERM);
         close(sfd);
         close(journal); /* only the Master and the Writer hold the journal (and its flock) */
         _exit(b_worker(listener, cfg, index + 1, admin_fd));
@@ -97,6 +102,7 @@ int b_master(int listener, const BConfig *cfg)
     if (sfd < 0)
         goto done;
     /* 依販售日期建立票務 IPC，再依選項啟用管理快照。 */
+    ipc_remove_stale();
     if (ipc_init_date(cfg->sale_date) < 0) {
         log_error(0, "ipc_init failed errno=%d", errno);
         goto done;

@@ -425,6 +425,16 @@ After replay the master rebuilds the seat map from the active orders and refuses
 orders overlap. Account IDs are the line numbers of the `-a` account file, so only append accounts to it:
 reordering it would hand existing orders to other accounts. `tests/test_journal.py` tests each case.
 
+#### When the master dies
+
+Workers ask the kernel for `SIGTERM` when the master dies (`PR_SET_PDEATHSIG`) and go through the normal
+drain: they close the listen socket at once, stop reading requests and send the replies already queued.
+The writer notices it has been orphaned, writes every event left in shared memory, and exits once no new
+event has arrived for 300 ms, which releases the journal lock. A new master removes the shared memory and
+queue names of masters that no longer run, and waits up to 3 s for the journal lock, so after `kill -9`
+of the master a new server can start on the same port straight away with every order
+(`tests/test_recovery.py`).
+
 ### Acceptance checks
 
 - 50 accounts book the full route on one train; all succeed and the 51st gets `SOLD_OUT`.

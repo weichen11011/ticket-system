@@ -48,6 +48,8 @@ extern mqd_t queue;
 int ipc_init(void);
 int ipc_init_date(uint32_t date);
 void ipc_cleanup(void);
+/* Unlinks the shared memory and queue of servers whose Master no longer runs. */
+void ipc_remove_stale(void);
 int tx_lock(void);
 void tx_unlock(void);
 /*
