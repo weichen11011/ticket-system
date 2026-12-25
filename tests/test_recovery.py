@@ -4,11 +4,14 @@
   - kill -9 the Master: Workers and Writer exit by themselves, the port, the
     journal lock and the IPC names are released, and a new server starts on
     the same port right away with every order intact.
+  - kill -9 the Writer: the Master starts a new one, service never stops,
+    and every order reaches the log (a restart replays the same state).
 
     python3 tests/test_recovery.py [--server build/server]
 """
 import argparse
 import os
+import re
 import signal
 import sys
 import time
@@ -94,12 +97,45 @@ def test_master_killed(exe, d):
     ok("new server on the same port within 5 s: old IPC names removed, orders intact")
 
 
+def test_writer_killed(exe, d):
+    log = d / "writer.log"
+    srv = Server(exe, log, "-c")
+    try:
+        users = [srv.login(n) for n in (1, 2, 3)]
+        assert book(users[0], 101, 1, 7)[0] == ST["OK"]
+        for round in range(3):   # several deaths in a row, below the restart limit
+            writer = int(re.findall(r"(?:writer pid=|restarted pid=)(\d+)", srv.text())[-1])
+            os.kill(writer, signal.SIGKILL)
+            eventually(lambda: srv.text().count("restarted pid=") == round + 1, what="writer restart")
+        assert book(users[1], 103, 1, 7)[0] == ST["OK"]
+        assert book(users[2], 105, 1, 7)[0] == ST["OK"]
+        before = [orders(c) for c in users] + [remaining(users[0], 101, 1, 7)]
+        for c in users:
+            c.close()
+    finally:
+        srv.stop()
+    lines = log.read_text().splitlines()
+    assert len({l for l in lines}) == 3 and all(l.startswith("BOOK ") for l in lines), lines
+    ok("kill -9 Writer three times: restarted each time, service continues")
+
+    srv = Server(exe, log)
+    try:
+        users = [srv.login(n) for n in (1, 2, 3)]
+        assert [orders(c) for c in users] + [remaining(users[0], 101, 1, 7)] == before
+        for c in users:
+            c.close()
+    finally:
+        srv.stop()
+    ok("every order written while Writers died is replayed after restart")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="build/server")
     exe = str(Path(ap.parse_args().server).resolve())
     with tempfile.TemporaryDirectory() as tmp:
         test_master_killed(exe, Path(tmp))
+        test_writer_killed(exe, Path(tmp))
     print(f"{passed} passed, 0 failed")
 
 
