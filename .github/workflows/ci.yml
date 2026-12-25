@@ -18,8 +18,19 @@ jobs:
         run: make -j"$(nproc)"
       - name: Test
         run: make test
-      - name: Benchmark ticket_book()
-        run: make bench
+      - name: Benchmark ticket_book() (this PR, then its base on the same machine)
+        run: |
+          make bench
+          if [ -n "$BASE_SHA" ]; then
+            git fetch -q --depth=1 origin "$BASE_SHA"
+            git worktree add -q /tmp/base "$BASE_SHA"
+            echo "base $BASE_SHA:"
+            gcc -O2 -g -std=c11 -D_GNU_SOURCE -I/tmp/base/include /tmp/base/service/*.c \
+                tests/bench_book.c -o /tmp/bench_base -lpthread -lrt && /tmp/bench_base \
+                || echo "base cannot run this benchmark"
+          fi
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
 
   sanitizers:
     name: ASan / UBSan
