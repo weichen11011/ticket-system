@@ -14,7 +14,11 @@
 /*
  * orders.log holds one event per line, oldest first, appended by the order writer:
  *
- *   BOOK|CANCEL id account date train from to car row seat
+ *   BOOK|CANCEL id account date train from to car row seat [k/n]
+ *
+ * k/n marks seat k of an n-seat BOOK (n >= 2). Its n lines are consecutive,
+ * and replay applies them only once all n are there: a crash cannot restore
+ * half of an all-or-nothing BOOK.
  *
  * At startup journal_open() replays the file into shared memory, so seats,
  * orders and the next order ID survive a restart. ticket_replay() holds the
@@ -60,11 +64,11 @@ static int parse_u32(const char *s, uint32_t *out)
 /* Splits one line (newline already removed) on single spaces into an Event. */
 static int parse_line(char *line, Event *e)
 {
-    enum { FIELDS = 10 };
-    char *field[FIELDS];
+    enum { FIELDS = 10, MAX_FIELDS = 11 };
+    char *field[MAX_FIELDS];
     unsigned n = 0;
     for (char *p = line;;) {
-        if (n == FIELDS)
+        if (n == MAX_FIELDS)
             return -1;
         field[n++] = p;
         char *sp = strchr(p, ' ');
@@ -73,7 +77,7 @@ static int parse_line(char *line, Event *e)
         *sp = '\0';
         p = sp + 1;
     }
-    if (n != FIELDS)
+    if (n != FIELDS && n != MAX_FIELDS)
         return -1;
     int cancel;
     if (!strcmp(field[0], "BOOK"))
@@ -98,14 +102,36 @@ static int parse_line(char *line, Event *e)
                             .to = v[5],
                             .state = cancel ? ORDER_CANCELLED : ORDER_ACTIVE,
                             .seat = {(uint8_t)v[6], (uint8_t)v[7], field[9][0], 1}}};
+    if (n == MAX_FIELDS) {
+        const char *k = field[10];
+        if (cancel || strlen(k) != 3 || k[1] != '/' || k[0] < '1' || k[0] > '9' || k[2] < '2' ||
+            k[2] > '9' || k[0] > k[2])
+            return -1;
+        e->part = (uint8_t)(k[0] - '0');
+        e->parts = (uint8_t)(k[2] - '0');
+    }
     return 0;
 }
 
 static int format_line(char *buf, size_t cap, const Event *e)
 {
-    return snprintf(buf, cap, "%s %u %u %u %u %u %u %u %u %c\n", e->cancel ? "CANCEL" : "BOOK",
+    char part[8] = "";
+    if (e->parts > 1)
+        snprintf(part, sizeof part, " %u/%u", e->part, e->parts);
+    return snprintf(buf, cap, "%s %u %u %u %u %u %u %u %u %c%s\n", e->cancel ? "CANCEL" : "BOOK",
                     e->id, e->account, e->ticket.date, e->ticket.train_id, e->ticket.from,
-                    e->ticket.to, e->ticket.seat.car, e->ticket.seat.row, e->ticket.seat.seat);
+                    e->ticket.to, e->ticket.seat.car, e->ticket.seat.row, e->ticket.seat.seat,
+                    part);
+}
+
+/* Line k + 1 of the multi-seat BOOK whose first k lines are in group. */
+static int continues(const Event *group, unsigned k, const Event *e)
+{
+    const Event *last = &group[k - 1];
+    return !e->cancel && e->parts == group[0].parts && e->part == k + 1 && e->id == last->id + 1 &&
+           e->account == last->account && e->ticket.date == last->ticket.date &&
+           e->ticket.train_id == last->ticket.train_id && e->ticket.from == last->ticket.from &&
+           e->ticket.to == last->ticket.to;
 }
 
 /*
@@ -148,6 +174,23 @@ int journal_repair(int fd)
     return trim_partial_tail(fd, &st);
 }
 
+/* Applies one event, or reports line `lineno` as the reason for refusing. */
+static int apply(const Event *e, unsigned lineno, uint32_t *max_id, const char *path,
+                 JournalStats *st)
+{
+    const char *why = "invalid event";
+    int r = ticket_replay(e, max_id, &why);
+    if (r < 0) {
+        fail(st, "%s:%u: %s", path, lineno, why);
+        return -1;
+    }
+    if (r == 0)
+        st->applied++;
+    else
+        st->skipped++;
+    return 0;
+}
+
 static int replay(int fd, const char *path, JournalStats *st)
 {
     int copy = dup(fd);
@@ -161,8 +204,12 @@ static int replay(int fd, const char *path, JournalStats *st)
     rewind(f);
     char line[LINE_MAX_LEN + 2];
     uint32_t max_id = 0;
+    /* Lines of a multi-seat BOOK wait here until all of them have been read. */
+    Event group[TICKET_QTY_MAX];
+    unsigned group_lines[TICKET_QTY_MAX], grouped = 0;
+    off_t offset = 0, group_offset = 0;
     int rc = 0;
-    while (fgets(line, sizeof line, f)) {
+    while (rc == 0 && fgets(line, sizeof line, f)) {
         st->lines++;
         size_t len = strlen(line);
         if (len == 0 || line[len - 1] != '\n') { /* len 0: the line starts with a NUL byte */
@@ -170,6 +217,8 @@ static int replay(int fd, const char *path, JournalStats *st)
             rc = -1;
             break;
         }
+        off_t line_offset = offset;
+        offset += (off_t)len;
         line[len - 1] = '\0';
         Event e;
         if (parse_line(line, &e) < 0) {
@@ -177,17 +226,36 @@ static int replay(int fd, const char *path, JournalStats *st)
             rc = -1;
             break;
         }
-        const char *why = "invalid event";
-        int r = ticket_replay(&e, &max_id, &why);
-        if (r < 0) {
-            fail(st, "%s:%u: %s", path, st->lines, why);
-            rc = -1;
-            break;
+        if (grouped) {
+            if (continues(group, grouped, &e)) {
+                group[grouped] = e;
+                group_lines[grouped++] = st->lines;
+                if (grouped == group[0].parts) {
+                    for (unsigned k = 0; k < grouped && rc == 0; k++)
+                        rc = apply(&group[k], group_lines[k], &max_id, path, st);
+                    grouped = 0;
+                }
+                continue;
+            }
+            /* The writer died part way through this BOOK and wrote it again
+             * later: drop the incomplete copy. */
+            st->dropped += grouped;
+            grouped = 0;
         }
-        if (r == 0)
-            st->applied++;
-        else
-            st->skipped++;
+        if (e.parts > 1) {
+            if (e.part != 1) {
+                fail(st, "%s:%u: seat %u/%u of a BOOK without its first seat", path, st->lines,
+                     e.part, e.parts);
+                rc = -1;
+                break;
+            }
+            group[0] = e;
+            group_lines[0] = st->lines;
+            group_offset = line_offset;
+            grouped = 1;
+            continue;
+        }
+        rc = apply(&e, st->lines, &max_id, path, st);
     }
     if (!rc && ferror(f)) {
         fail(st, "%s: read error", path);
@@ -196,6 +264,15 @@ static int replay(int fd, const char *path, JournalStats *st)
     fclose(f);
     if (rc)
         return -1;
+    if (grouped) {
+        /* Like a half-written line: cut the unfinished BOOK off the end, so
+         * new lines are not appended after it. */
+        if (ftruncate(fd, group_offset) < 0 || fdatasync(fd) < 0) {
+            fail(st, "%s: cannot cut an unfinished BOOK: %s", path, strerror(errno));
+            return -1;
+        }
+        st->dropped += grouped;
+    }
     shared->next_id = max_id;
     const char *why = "";
     if (ticket_check(&why) < 0) {
@@ -291,6 +368,12 @@ static int drain(int fd, unsigned *cursor)
         for (unsigned i = 0; i < n; i++)
             batch[i] = shared->events[(*cursor + i) % EVENT_RING];
         tx_unlock();
+        /* Keep each multi-seat BOOK inside one write(): a batch cut short by
+         * WRITE_BATCH stops before the BOOK that would not fit. BOOK records
+         * all its seats under one lock, so a batch cut by event_count holds
+         * every seat already. */
+        if (n == WRITE_BATCH && batch[n - 1].parts > 1 && batch[n - 1].part < batch[n - 1].parts)
+            n -= batch[n - 1].part;
         if (!n)
             return 0;
         size_t len = 0;

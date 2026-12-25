@@ -419,7 +419,6 @@ def t_check_order(h, p):
         ("QUERY", query_body(DATE, 101, 1, 7, cls=2), "NOT_SUPPORTED"),
         ("BOOK", book_body(DATE, 101, 7, 1, cls=2), "INVALID_ROUTE"),  # 方向在 NOT_SUPPORTED 之前
         ("BOOK", book_body(DATE, 101, 1, 7, cls=2), "NOT_SUPPORTED"),
-        ("BOOK", book_body(DATE, 101, 1, 7, qty=2), "NOT_SUPPORTED"),
     ]
     for i, (op, body, want) in enumerate(cases):
         rop, st, pl = c.call(OP[op], 300 + i, body)
@@ -483,6 +482,48 @@ def t_sold_out_cancel(h, p):
     assert struct.unpack("!III", pl)[1] == 50                          # 北上不受影響
     owner.close()
     late.close()
+
+
+@case("一次訂多張：全有或全無、每席一筆訂單；靠窗 A/D、靠走道 B/C；全部取消後才能再訂")
+def t_multi_seat(h, p):
+    seats_of = lambda pl: [s[1][:3] for s in parse_book(pl)[1]]
+    a = login(h, p, 1701)
+    _, pl = expect(a, "BOOK", book_body(DATE, 121, TAIPEI, KAOHSIUNG, pref=1, qty=3), "OK")
+    left, booked = parse_book(pl)
+    assert left == 47 and seats_of(pl) == [(1, 1, "A"), (1, 1, "D"), (1, 2, "A")], booked
+    ids = [b[0] for b in booked]
+    assert ids == list(range(ids[0], ids[0] + 3)), ids
+    expect(a, "BOOK", book_body(DATE, 121, TAIPEI, TAICHUNG), "ALREADY_BOOKED")
+    b = login(h, p, 1702)
+    _, pl = expect(b, "BOOK", book_body(DATE, 121, TAIPEI, KAOHSIUNG, pref=2, qty=2), "OK")
+    assert seats_of(pl) == [(1, 1, "B"), (1, 1, "C")], pl
+    for n in range(1703, 1707):                                        # 4 x 9 seats: 9 left
+        c = login(h, p, n)
+        expect(c, "BOOK", book_body(DATE, 121, TAIPEI, KAOHSIUNG, qty=9), "OK")
+        c.close()
+    c = login(h, p, 1707)
+    _, pl = expect(c, "BOOK", book_body(DATE, 121, TAIPEI, KAOHSIUNG, qty=5), "OK")
+    assert parse_book(pl)[0] == 4
+    c.close()
+    late = login(h, p, 1708)
+    _, pl = expect(late, "BOOK", book_body(DATE, 121, TAIPEI, KAOHSIUNG, qty=5), "SOLD_OUT")
+    assert struct.unpack("!I", pl) == (4,), pl                         # nothing was booked
+    _, pl = expect(late, "QUERY", query_body(DATE, 121, TAIPEI, KAOHSIUNG), "OK")
+    assert struct.unpack("!III", pl)[1] == 4
+    _, pl = expect(late, "BOOK", book_body(DATE, 121, TAIPEI, KAOHSIUNG, pref=1, qty=4), "OK")
+    assert parse_book(pl)[0] == 0 and len(parse_book(pl)[1]) == 4
+    _, pl = expect(a, "CANCEL", u32(ids[1]), "OK")
+    assert struct.unpack("!II", pl) == (ids[1], 1), pl
+    expect(a, "BOOK", book_body(DATE, 121, TAIPEI, KAOHSIUNG), "ALREADY_BOOKED")  # 2 still active
+    for oid in (ids[0], ids[2]):
+        expect(a, "CANCEL", u32(oid), "OK")
+    _, pl = expect(a, "BOOK", book_body(DATE, 121, TAIPEI, KAOHSIUNG, qty=3), "OK")
+    assert parse_book(pl)[0] == 0
+    _, pl = expect(a, "ORDER", u32(DATE), "OK")
+    states = sorted(o["state"] for o in parse_orders(pl) if o["train"] == 121)
+    assert states == [1, 1, 1, 2, 2, 2], states
+    for c in (a, b, late):
+        c.close()
 
 
 @case("北上訂票；南下車次走北上方向回 INVALID_ROUTE")

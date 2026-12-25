@@ -42,7 +42,7 @@ def check_rail(exe, port, directory, options, date):
                 check('TRAINS', trains_body(0, 0, 7), 'INVALID_ROUTE', 'RESPONSE')
                 check('QUERY', query_body(date, 0, 1, 7), 'NOT_FOUND', 'RESPONSE')
                 check('BOOK', book_body(date, 101, 7, 1, cls=2), 'INVALID_ROUTE', 'RESPONSE')
-                check('BOOK', book_body(date, 101, 1, 7, qty=2), 'NOT_SUPPORTED', 'RESPONSE')
+                check('BOOK', book_body(date, 101, 1, 7, cls=2), 'NOT_SUPPORTED', 'RESPONSE')
                 check('QUERY', query_body(date, 101, 1, 7, cls=2), 'NOT_SUPPORTED', 'RESPONSE')
                 cli = ['python3', 'tools/ticket-admin.py', '--directory', str(admin)]
                 def display(command):

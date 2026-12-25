@@ -407,16 +407,41 @@ static void cmd_query(const char *a1, const char *a2, const char *a3)
     }
 }
 
-static void cmd_book(const char *a1, const char *a2, const char *a3)
+/* Optional "[qty] [window|aisle]" after the route, in either order. */
+static int parse_book_options(const char *a4, const char *a5, uint8_t *qty, uint8_t *pref)
+{
+    const char *opt[2] = { a4, a5 };
+    *qty = 1;
+    *pref = CTP_SEAT_PREF_NONE;
+    for (int i = 0; i < 2 && opt[i]; i++) {
+        char *end;
+        unsigned long n = strtoul(opt[i], &end, 10);
+        if (!strcmp(opt[i], "window"))
+            *pref = CTP_SEAT_PREF_WINDOW;
+        else if (!strcmp(opt[i], "aisle"))
+            *pref = CTP_SEAT_PREF_AISLE;
+        else if (*opt[i] && !*end && n >= 1 && n <= 9)
+            *qty = (uint8_t)n;
+        else {
+            printf("Usage: book <train> <from> <to> [1-9] [window|aisle]\n");
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void cmd_book(const char *a1, const char *a2, const char *a3, const char *a4,
+                     const char *a5)
 {
     uint32_t train;
-    uint8_t from, to;
-    if (parse_trip("book", a1, a2, a3, &train, &from, &to) != 0 || need_date() != 0)
+    uint8_t from, to, qty, pref;
+    if (parse_trip("book", a1, a2, a3, &train, &from, &to) != 0 ||
+        parse_book_options(a4, a5, &qty, &pref) != 0 || need_date() != 0)
         return;
 
     ctp_book_req_t req = { .date = g_date, .train_id = train, .from = from, .to = to,
-                           .cls = CTP_CLASS_ANY, .seat_pref = CTP_SEAT_PREF_NONE, .qty = 1 };
-    uint8_t body[CTP_BOOK_REQ_SIZE], out[64];
+                           .cls = CTP_CLASS_ANY, .seat_pref = pref, .qty = qty };
+    uint8_t body[CTP_BOOK_REQ_SIZE], out[CTP_BOOK_RES_HEAD + 9 * CTP_BOOKED_SEAT_SIZE];
     size_t n = 0;
     uint16_t st;
     char d[16], s[8];
@@ -425,21 +450,33 @@ static void cmd_book(const char *a1, const char *a2, const char *a3)
     if (call(CTP_OP_BOOK, body, sizeof(body), &st, out, sizeof(out), &n) != 0)
         return;
     if (st == CTP_ST_OK) {
-        ctp_booked_seat_t seat;
+        ctp_booked_seat_t seat[9];
         uint32_t left;
         size_t cnt = 0;
-        if (ctp_decode_book_res(out, n, &left, &seat, 1, &cnt) != 0 || cnt != 1) {
-            printf("Book: OK but the reply was malformed; run order to see the ticket\n");
+        if (ctp_decode_book_res(out, n, &left, seat, 9, &cnt) != 0 || cnt != qty) {
+            printf("Book: OK but the reply was malformed; run order to see the tickets\n");
             return;
         }
-        printf("Booked! Order %u: train %u on %s, %s -> %s, car %u seat %s; %u seats left on this route\n",
-               seat.order_id, train, rail_date(g_date, d), ctp_station_name(from),
-               ctp_station_name(to), seat.seat.car, rail_seat(&seat.seat, s), left);
+        if (cnt == 1) {
+            printf("Booked! Order %u: train %u on %s, %s -> %s, car %u seat %s; %u seats left on this route\n",
+                   seat[0].order_id, train, rail_date(g_date, d), ctp_station_name(from),
+                   ctp_station_name(to), seat[0].seat.car, rail_seat(&seat[0].seat, s), left);
+            return;
+        }
+        printf("Booked %zu seats on train %u on %s, %s -> %s; %u seats left on this route\n", cnt,
+               train, rail_date(g_date, d), ctp_station_name(from), ctp_station_name(to), left);
+        for (size_t i = 0; i < cnt; i++)
+            printf("  Order %u: car %u seat %s\n", seat[i].order_id, seat[i].seat.car,
+                   rail_seat(&seat[i].seat, s));
     } else if (st == CTP_ST_SOLD_OUT) {
-        printf("Sold out: no seat is free all the way from %s to %s on train %u\n",
-               ctp_station_name(from), ctp_station_name(to), train);
+        if (qty == 1)
+            printf("Sold out: no seat is free all the way from %s to %s on train %u\n",
+                   ctp_station_name(from), ctp_station_name(to), train);
+        else
+            printf("Sold out: fewer than %u seats are free from %s to %s on train %u; nothing was booked\n",
+                   qty, ctp_station_name(from), ctp_station_name(to), train);
     } else if (st == CTP_ST_ALREADY_BOOKED) {
-        printf("You already have an active order on train %u for %s (one per train per day)\n",
+        printf("You already have an active order on train %u for %s (cancel it to book this train again)\n",
                train, rail_date(g_date, d));
     } else if (st == CTP_ST_NOT_FOUND && date_moved()) {
         /* Never rebook on another date by ourselves: the user picks the day. */
@@ -532,7 +569,8 @@ static void help(void)
            "  login <user> <password> | login <number>   log in (test accounts user0001/pass0001 ...)\n"
            "  trains <from> <to>                         list trains and free seats for a route\n"
            "  query <train> <from> <to>                  free seats on one train for a route\n"
-           "  book <train> <from> <to>                   book one seat, e.g. book 101 Taipei Taichung\n"
+           "  book <train> <from> <to> [1-9] [window|aisle]\n"
+           "                                             book seats, all or none, e.g. book 101 Taipei Taichung 2 window\n"
            "  order                                      list my orders\n"
            "  cancel <order ID>                          cancel an order\n"
            "  logout                                     log out\n"
@@ -553,18 +591,22 @@ static int dispatch(char *line, uint64_t *sleep_until)
     char *a1 = strtok_r(NULL, " \t\r\n", &save);
     char *a2 = strtok_r(NULL, " \t\r\n", &save);
     char *a3 = strtok_r(NULL, " \t\r\n", &save);
+    char *a4 = strtok_r(NULL, " \t\r\n", &save);
+    char *a5 = strtok_r(NULL, " \t\r\n", &save);
     if (!g_interactive) {
         int secret = !strcmp(cmd, "login");   /* never echo a password */
         const char *e2 = secret ? NULL : a2, *e3 = secret ? NULL : a3;
-        printf("> %s%s%s%s%s%s%s\n", cmd, a1 ? " " : "", a1 ? a1 : "", e2 ? " " : "",
-               e2 ? e2 : "", e3 ? " " : "", e3 ? e3 : "");
+        const char *e4 = secret ? NULL : a4, *e5 = secret ? NULL : a5;
+        printf("> %s%s%s%s%s%s%s%s%s%s%s\n", cmd, a1 ? " " : "", a1 ? a1 : "", e2 ? " " : "",
+               e2 ? e2 : "", e3 ? " " : "", e3 ? e3 : "", e4 ? " " : "", e4 ? e4 : "",
+               e5 ? " " : "", e5 ? e5 : "");
     }
 
     if (!strcmp(cmd, "quit") || !strcmp(cmd, "exit")) return 1;
     else if (!strcmp(cmd, "login"))     cmd_login(a1, a2);
     else if (!strcmp(cmd, "trains"))    cmd_trains(a1, a2);
     else if (!strcmp(cmd, "query"))     cmd_query(a1, a2, a3);
-    else if (!strcmp(cmd, "book"))      cmd_book(a1, a2, a3);
+    else if (!strcmp(cmd, "book"))      cmd_book(a1, a2, a3, a4, a5);
     else if (!strcmp(cmd, "order") || !strcmp(cmd, "orders")) show_orders();
     else if (!strcmp(cmd, "cancel"))    cmd_cancel(a1);
     else if (!strcmp(cmd, "logout"))    cmd_logout();

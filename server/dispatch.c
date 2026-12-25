@@ -100,7 +100,7 @@ int b_dispatch(BConn *c, const ctp_packet_t *p)
     ctp_trains_req_t timetable;
     ctp_query_req_t query;
     ctp_book_req_t book;
-    uint32_t value = 0, remaining = 0, id = 0;
+    uint32_t value = 0, remaining = 0;
     /* 先解碼請求並檢查 Session 權限，再呼叫對應功能。 */
     ctp_status_t st = CTP_ST_OK;
     switch (h->opcode) {
@@ -161,12 +161,16 @@ int b_dispatch(BConn *c, const ctp_packet_t *p)
                                        TICKET_SEAT_COUNT);
         break;
     case CTP_OP_BOOK: {
-        TicketSeat seat;
+        /* 一次最多訂 9 席，全有或全無；每一席是一筆訂單。 */
+        uint32_t ids[TICKET_QTY_MAX];
+        TicketSeat seats[TICKET_QTY_MAX];
         st = map_status(ticket_book(user, book.date, book.train_id, book.from, book.to, book.cls,
-                                    book.qty, book.seat_pref, &id, &seat, &remaining));
+                                    book.qty, book.seat_pref, ids, seats, &remaining));
         if (st == CTP_ST_OK) {
-            ctp_booked_seat_t result = {.order_id = id, .seat = wire_seat(seat)};
-            len = ctp_encode_book_res(payload, sizeof payload, remaining, &result, 1);
+            ctp_booked_seat_t result[TICKET_QTY_MAX];
+            for (unsigned k = 0; k < book.qty; k++)
+                result[k] = (ctp_booked_seat_t){.order_id = ids[k], .seat = wire_seat(seats[k])};
+            len = ctp_encode_book_res(payload, sizeof payload, remaining, result, book.qty);
         } else if (st == CTP_ST_SOLD_OUT) {
             ctp_put_u32(payload, remaining);
             len = 4;

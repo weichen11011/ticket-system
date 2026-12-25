@@ -98,8 +98,16 @@ def snapshot(srv, users, legs):
     return state
 
 
-def line(verb, oid, account, train, frm, to, row, letter, date=DATE):
-    return f"{verb} {oid} {account} {date} {train} {frm} {to} 1 {row} {letter}\n"
+def line(verb, oid, account, train, frm, to, row, letter, date=DATE, part=None):
+    tail = f" {part}" if part else ""
+    return f"{verb} {oid} {account} {date} {train} {frm} {to} 1 {row} {letter}{tail}\n"
+
+
+def group(first_id, account, seats, train=101, frm=1, to=7):
+    """Lines of one multi-seat BOOK; seats = [(row, letter), ...]."""
+    n = len(seats)
+    return "".join(line("BOOK", first_id + k, account, train, frm, to, row, letter, part=f"{k + 1}/{n}")
+                   for k, (row, letter) in enumerate(seats))
 
 
 def test_restart_keeps_orders(exe, d):
@@ -230,6 +238,67 @@ def test_invalid_histories(exe, d):
     ok("overlapping seats, CANCEL without BOOK, mismatched CANCEL, bad seat: refused")
 
 
+def test_multi_seat_restart(exe, d):
+    log = d / "multi.log"
+    srv = Server(exe, log, "-c")
+    try:
+        c = srv.login(1)
+        _, st, pl = c.call(OP["BOOK"], 2, book_body(DATE, 101, 1, 7, pref=1, qty=3))
+        assert st == ST["OK"] and len(parse_book(pl)[1]) == 3
+        before = (orders(c), remaining(c, 101, 1, 7))
+        c.close()
+    finally:
+        srv.stop()
+    assert [l.split()[-1] for l in log.read_text().splitlines()] == ["1/3", "2/3", "3/3"]
+    srv = Server(exe, log)
+    try:
+        c = srv.login(1)
+        assert (orders(c), remaining(c, 101, 1, 7)) == before
+        assert book(c, 101, 1, 2)[0] == ST["ALREADY_BOOKED"]
+        c.close()
+    finally:
+        srv.stop()
+    ok("multi-seat BOOK is journaled as k/n and replayed whole")
+
+
+def test_unfinished_multi_seat(exe, d):
+    # At the end of the log: cut off, like a half-written line.
+    log = d / "unfinished.log"
+    head = line("BOOK", 1, 1, 103, 1, 7, 1, "A")
+    log.write_text(head + group(2, 2, [(1, "A"), (1, "B"), (1, "C")])[:-1].rsplit("\n", 1)[0] + "\n")
+    srv = Server(exe, log)
+    try:
+        c = srv.login(2)
+        assert orders(c) == [] and remaining(c, 101, 1, 7) == 50
+        st, (oid, _) = book(c, 101, 1, 7)
+        assert st == ST["OK"] and oid == 2, (st, oid)    # the dropped IDs are free again
+        c.close()
+        assert "dropped 2 lines" in srv.text(), srv.text()
+    finally:
+        srv.stop()
+    lines = log.read_text().splitlines()
+    assert len(lines) == 2 and lines[1].startswith("BOOK 2 2 ") and "/" not in lines[1], lines
+
+    # In the middle: the writer wrote it again in full after a restart.
+    log = d / "rewritten.log"
+    seats = [(1, "A"), (1, "B"), (1, "C")]
+    full = group(1, 1, seats)
+    log.write_text("".join(full.splitlines(True)[:2]) + full + line("CANCEL", 2, 1, 101, 1, 7, 1, "B"))
+    srv = Server(exe, log)
+    try:
+        c = srv.login(1)
+        assert sorted((o["id"], o["state"]) for o in orders(c)) == [(1, 1), (2, 2), (3, 1)]
+        assert remaining(c, 101, 1, 7) == 48
+        c.close()
+        assert "dropped 2 lines" in srv.text(), srv.text()
+    finally:
+        srv.stop()
+
+    refuses(exe, d, "orphan-part", line("BOOK", 1, 1, 101, 1, 7, 1, "B", part="2/3"),
+            "orphan-part.log:1: seat 2/3 of a BOOK without its first seat")
+    ok("unfinished multi-seat BOOK: dropped (and cut off at the end); a stray seat is refused")
+
+
 def test_one_server_per_log(exe, d):
     log = d / "shared.log"
     first = Server(exe, log, "-c")
@@ -270,6 +339,8 @@ def main():
         test_duplicates_apply_once(exe, d)
         test_other_sale_date(exe, d)
         test_invalid_histories(exe, d)
+        test_multi_seat_restart(exe, d)
+        test_unfinished_multi_seat(exe, d)
         test_one_server_per_log(exe, d)
         test_reset_option(exe, d)
     print(f"{passed} passed, 0 failed")
