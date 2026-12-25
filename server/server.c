@@ -1,4 +1,5 @@
 #include "server_b.h"
+#include "security.h"
 #include "netutil.h"
 #include "ticket.h"
 #include "logger.h"
@@ -30,8 +31,9 @@ int main(int argc, char **argv)
     int opt;
     long v;
     log_level_t level = LV_INFO;
+    uint64_t lock_ms = SEC_LOCK_MS;
     /* 先驗證連接埠、Worker 數、逾時與販售日期，再啟動服務。 */
-    while ((opt = getopt(argc, argv, "p:w:t:i:s:b:a:o:m:d:crvh")) != -1) {
+    while ((opt = getopt(argc, argv, "p:w:t:i:s:b:a:o:m:d:L:crvh")) != -1) {
         switch (opt) {
         case 'p':
             v = number(optarg, 1, 65535);
@@ -78,6 +80,12 @@ int main(int argc, char **argv)
         case 'c':
             cfg.reset_orders = 1;
             break;
+        case 'L':
+            v = number(optarg, 0, 3600000);
+            if (v < 0)
+                goto usage;
+            lock_ms = (uint64_t)v;
+            break;
         case 'r':
             break; /* Rail service is now the default. */
         case 'd':
@@ -100,8 +108,21 @@ int main(int argc, char **argv)
     if (log_init("master", NULL, level) < 0)
         return 1;
     signal(SIGPIPE, SIG_IGN);
-    if (cfg.accounts && security_load_accounts(cfg.accounts) < 0) {
-        log_error(0, "account file failed");
+    if (cfg.accounts) {
+        int n = security_load_accounts(cfg.accounts);
+        if (n < 0) {
+            log_error(0, "account file failed");
+            return 1;
+        }
+        size_t hashed = security_hashed_accounts();
+        log_info(0, "accounts=%d hashed=%zu", n, hashed);
+        if (hashed < (size_t)n)
+            log_warn(0, "%zu accounts in %s store plain passwords; convert them with build/hashpw",
+                     (size_t)n - hashed, cfg.accounts);
+    }
+    /* 登入失敗計數在 fork 前建立，所有 Worker 共用。 */
+    if (security_init_lockout(SEC_FAIL_LIMIT, lock_ms) < 0) {
+        log_error(0, "login lockout table failed");
         return 1;
     }
     /* 建立共用監聽 Socket，交由 Master 管理後續行程與關機。 */
@@ -116,7 +137,7 @@ int main(int argc, char **argv)
 usage:
     fprintf(
         stderr,
-        "usage: %s [-p port] [-w workers] [-t partial_ms] [-i idle_ms] [-s write_ms] [-b ip] [-a accounts] [-o orders.log] [-c] [-m admin_dir] [-r | -d YYYYMMDD] [-v]\n",
+        "usage: %s [-p port] [-w workers] [-t partial_ms] [-i idle_ms] [-s write_ms] [-b ip] [-a accounts] [-L lock_ms] [-o orders.log] [-c] [-m admin_dir] [-r | -d YYYYMMDD] [-v]\n",
         argv[0]);
     return opt == 'h' ? 0 : 2;
 }
