@@ -18,6 +18,8 @@ jobs:
         run: make -j"$(nproc)"
       - name: Test
         run: make test
+      - name: Benchmark ticket_book()
+        run: make bench
 
   sanitizers:
     name: ASan / UBSan
