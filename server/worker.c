@@ -181,6 +181,10 @@ static void drain(Worker *w)
     w->draining = 1;
     w->deadline = nu_now_ms() + B_DRAIN_MS;
     (void)listener_set(w, 0);
+    /* Close the listen socket now, not at exit: after a Master crash a new
+     * server can bind the port while this Worker finishes its replies. */
+    close(w->listener);
+    w->listener = -1;
     for (unsigned i = 0; i < B_MAX_CONN; i++)
         if (w->c[i].fd >= 0) {
             w->c[i].closing = 1;
@@ -289,7 +293,8 @@ out:
         close(w.ep);
     if (w.sfd >= 0)
         close(w.sfd);
-    close(listener);
+    if (w.listener >= 0)
+        close(w.listener);
     log_info(0, "worker exit rc=%d", rc);
     return rc;
 }

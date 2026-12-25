@@ -38,3 +38,4 @@ jobs:
           python3 tests/test_concurrency.py --server build-asan/server --clients 100
           python3 tests/test_reliability.py --server build-asan/server --clients 100
           python3 tests/test_journal.py --server build-asan/server
+          python3 tests/test_recovery.py --server build-asan/server

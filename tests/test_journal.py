@@ -36,8 +36,8 @@ def free_port():
 
 
 class Server:
-    def __init__(self, exe, log, *extra, expect_ready=True):
-        self.port = free_port()
+    def __init__(self, exe, log, *extra, expect_ready=True, port=None):
+        self.port = port or free_port()
         self.out = tempfile.TemporaryFile(mode="w+")
         self.proc = subprocess.Popen([exe, "-p", str(self.port), "-w", "2", "-o", str(log), *extra],
                                      stdout=self.out, stderr=subprocess.STDOUT, start_new_session=True)
