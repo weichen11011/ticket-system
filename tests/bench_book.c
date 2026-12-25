@@ -11,7 +11,10 @@
 #include <time.h>
 
 #define D TICKET_DEFAULT_DATE
-#define ROUNDS 20000u
+/* Every BOOK uses a new slot until all are used, so the empty-table case
+ * stays short to keep the table near empty while it is measured. */
+#define EMPTY_ROUNDS 500u
+#define FULL_ROUNDS 20000u
 
 static uint32_t id, remaining;
 static TicketSeat seat;
@@ -25,10 +28,10 @@ static double now_us(void)
 
 /* Mean microseconds per BOOK; each booked order is cancelled (untimed) so the
  * train never sells out and the table size stays the same. */
-static double measure(void)
+static double measure(unsigned rounds)
 {
     double total = 0;
-    for (unsigned i = 0; i < ROUNDS; i++) {
+    for (unsigned i = 0; i < rounds; i++) {
         unsigned account = 2 + i % 1000;
         double t0 = now_us();
         TicketStatus s = ticket_book(account, D, 103, 1, 7, 1, 1, 0, &id, &seat, &remaining);
@@ -37,13 +40,13 @@ static double measure(void)
         assert(ticket_cancel(account, id, &remaining) == T_OK);
         shared->event_done = shared->event_count;
     }
-    return total / ROUNDS;
+    return total / rounds;
 }
 
 int main(void)
 {
     assert(ipc_init() == 0);
-    double empty = measure();
+    double empty = measure(EMPTY_ROUNDS);
     ipc_cleanup();
 
     assert(ipc_init() == 0);
@@ -52,10 +55,10 @@ int main(void)
         assert(ticket_cancel(1, id, &remaining) == T_OK);
         shared->event_done = shared->event_count;
     }
-    double full = measure();
+    double full = measure(FULL_ROUNDS);
     ipc_cleanup();
 
-    printf("ticket_book: empty table %.2f us, %u slots used %.2f us (mean of %u)\n", empty,
-           ORDER_SLOTS - 1, full, ROUNDS);
+    printf("ticket_book: near-empty table %.2f us (mean of %u), %u slots used %.2f us (mean of %u)\n",
+           empty, EMPTY_ROUNDS, ORDER_SLOTS - 1, full, FULL_ROUNDS);
     return 0;
 }
