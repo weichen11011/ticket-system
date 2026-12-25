@@ -115,7 +115,7 @@ static int parse_line(char *line, Event *e)
 
 static int format_line(char *buf, size_t cap, const Event *e)
 {
-    char part[8] = "";
+    char part[16] = "";
     if (e->parts > 1)
         snprintf(part, sizeof part, " %u/%u", e->part, e->parts);
     return snprintf(buf, cap, "%s %u %u %u %u %u %u %u %u %c%s\n", e->cancel ? "CANCEL" : "BOOK",
