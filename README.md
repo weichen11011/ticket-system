@@ -381,6 +381,17 @@ tickets can be booked and cancelled.
   slot N - 1, so CANCEL finds it directly.
 - ORDER and the admin snapshots pick orders newest first by order ID (`orders_newest()`), unaffected by slot
   reuse.
+- BOOK does not scan the order table: `shared->booked[account][train]` counts each account's active orders
+  per train (4,097 × 34 bytes, about 136 KB). BOOK and CANCEL keep it in step, replay rebuilds it, and lock
+  recovery recomputes it from the orders. `make bench` measures one BOOK (GitHub Actions runner, same
+  machine for both columns):
+
+  | Order table | Scanning (before) | Index |
+  |---|---|---|
+  | Near empty | 0.99 µs | 0.95 µs |
+  | 16,383 of 16,384 slots used | 6.46 µs | 0.83 µs |
+
+  Both columns include the message-queue notification (`mq_send()`), which is most of the remaining time.
 - When the order writer falls a full journal behind, BOOK and CANCEL return `BUSY` instead of overwriting
   events not yet written to the file.
 
