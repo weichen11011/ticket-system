@@ -3,7 +3,9 @@
  *
  * 帳號來源：
  *   1. 預設：user0001 .. user<N> 對應密碼 pass0001 .. pass<N>（N = SEC_DEFAULT_ACCOUNTS）
- *   2. 若呼叫 security_load_accounts(path)，改用檔案內的帳號（每行 "帳號 密碼"）
+ *   2. 若呼叫 security_load_accounts(path)，改用檔案內的帳號（每行 "帳號 密碼"）。
+ *      密碼欄以 '$' 開頭時是 crypt(3) 的加鹽雜湊（tools/hashpw 產生），否則是明文。
+ *      帳號編號 = 檔案中的順序，所以帳號只能往後加。
  * 帳號表應在 Master fork() 前載入，Worker 繼承唯讀副本。
  *
  * 日誌一律只記帳號，不記密碼。
@@ -18,6 +20,9 @@
 
 #define SEC_DEFAULT_ACCOUNTS 2000u
 #define SEC_MAX_ACCOUNTS     4096u
+#define SEC_MAX_SECRET       160u     /* 帳號檔密碼欄最長（雜湊）  */
+#define SEC_FAIL_LIMIT       5u       /* 連續失敗幾次後暫停        */
+#define SEC_LOCK_MS          30000u   /* 暫停多久（毫秒）          */
 
 /* 每條連線一份，放在 B 的連線狀態裡；連線關閉即失效 */
 typedef struct {
@@ -31,6 +36,15 @@ void session_init(session_t *s);
 
 /* 載入帳號檔；回傳載入筆數，失敗回傳 -1。path 為 NULL 則回到預設帳號 */
 int security_load_accounts(const char *path);
+/* 帳號檔中以雜湊儲存密碼的筆數 */
+size_t security_hashed_accounts(void);
+
+/*
+ * 登入失敗限制：同一帳號連續失敗 limit 次後暫停 lock_ms 毫秒（不是永久鎖定），
+ * 成功登入會歸零。計數放在共享匿名記憶體，必須在 fork() 前呼叫，所有 Worker 共用。
+ * limit 或 lock_ms 為 0 表示不限制。沒有呼叫時也不限制。
+ */
+int security_init_lockout(unsigned limit, uint64_t lock_ms);
 
 /* 驗證帳密：OK 時寫入 *user_id；否則回傳 CTP_ST_AUTH_FAIL */
 ctp_status_t security_check_credentials(const char *user, const char *pass,

@@ -5,6 +5,7 @@
 #   make gui    編譯 GTK 版 Client build/gui（需要 libgtk-3-dev；make 偵測到 GTK 時也會自動編）
 #   make test   執行 tests/ 下的驗收測試
 #   make bench  量測 ticket_book() 在空訂單表與近滿訂單表的耗時
+#   build/hashpw 把帳號檔的明文密碼轉成加鹽雜湊（見 tools/hashpw.c）
 #   make clean  清除編譯產物
 #
 # 產物一律放在 build/（目的檔在 build/obj/）；執行檔以 rpath=$ORIGIN 找到同目錄的 libnetutil.so，
@@ -13,7 +14,7 @@
 CC      ?= gcc
 CFLAGS  ?= -O2 -g
 override CFLAGS += -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wshadow -Iinclude -MMD -MP
-override LDLIBS += -lpthread -lrt
+override LDLIBS += -lpthread -lrt -lcrypt
 PYTHON  ?= python3
 
 BUILD   := build
@@ -45,7 +46,7 @@ GTK_CFLAGS := $(patsubst -I%,-isystem %,$(shell pkg-config --cflags gtk+-3.0))
 GTK_LIBS   := $(shell pkg-config --libs gtk+-3.0)
 endif
 
-BINS :=
+BINS := $(BUILD)/hashpw
 ifneq ($(SERVER_SRCS),)
 BINS += $(BUILD)/server
 endif
@@ -110,6 +111,9 @@ $(OBJ)/client/gui.o: override CFLAGS += $(GTK_CFLAGS)
 
 $(BUILD)/gui: $(GUI_SRCS:%.c=$(OBJ)/%.o) $(LIBNAME)
 	$(CC) -o $@ $(GUI_SRCS:%.c=$(OBJ)/%.o) -L$(BUILD) -lnetutil $(RPATH) $(GTK_LIBS) $(LDLIBS)
+
+$(BUILD)/hashpw: $(OBJ)/tools/hashpw.o
+	$(CC) -o $@ $< $(LDLIBS)
 
 $(BUILD)/test_protocol: $(OBJ)/tests/test_protocol.o $(LIBNAME)
 	$(CC) -o $@ $< -L$(BUILD) -lnetutil $(RPATH) $(LDLIBS)
