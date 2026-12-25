@@ -80,7 +80,7 @@ static void test_date_and_class_validation(void)
 {
     assert(ticket_query(20261225, 101, 1, 7, 1, &remaining) == T_NOT_FOUND);
     assert(ticket_query(D, 101, 1, 7, 2, &remaining) == T_NOT_SUPPORTED);
-    assert(ticket_book(1, D, 101, 1, 7, 1, 2, 0, &id, &seat, &remaining) == T_NOT_SUPPORTED);
+    assert(ticket_book(1, D, 101, 1, 7, 2, 1, 0, &id, &seat, &remaining) == T_NOT_SUPPORTED);
     assert(ticket_query(0, 101, 1, 7, 1, &remaining) == T_BAD_REQUEST);
 }
 
@@ -299,6 +299,140 @@ static void test_lock_owner_death(void)
     puts("lock owner death at every step PASS");
 }
 
+/* Several seats in one BOOK: preference order, all or nothing, one booking
+ * per account and train until every seat of it is cancelled. */
+static void test_multi_seat(void)
+{
+    uint32_t ids[TICKET_QTY_MAX];
+    TicketSeat seats[TICKET_QTY_MAX];
+    fresh();
+    assert(ticket_book(1, D, 101, 1, 7, 1, 3, 1, ids, seats, &remaining) == T_OK &&
+           remaining == STOCK - 3);
+    assert(seats[0].row == 1 && seats[0].seat == 'A' && seats[1].row == 1 && seats[1].seat == 'D' &&
+           seats[2].row == 2 && seats[2].seat == 'A');
+    assert(ids[1] == ids[0] + 1 && ids[2] == ids[0] + 2);
+    assert(ticket_book(2, D, 101, 1, 7, 1, 2, 2, ids + 3, seats + 3, &remaining) == T_OK);
+    assert(seats[3].seat == 'B' && seats[4].seat == 'C' && seats[3].row == 1);
+    assert(book(1, 101, 2, 3) == T_ALREADY_BOOKED);
+
+    /* Window seats run out: the rest come in seat order. 13A is a window
+     * seat, 13B an aisle seat. */
+    unsigned window_left = 0;
+    for (unsigned i = 0; i < STOCK; i++)
+        window_left += (i % 4 == 0 || i % 4 == 3);
+    window_left -= 3;   /* 1A, 1D, 2A */
+    assert(window_left == 22);
+    uint32_t more[9];
+    TicketSeat ms[9];
+    unsigned account = 10;
+    for (; window_left >= 9; window_left -= 9)
+        assert(ticket_book(account++, D, 101, 1, 7, 1, 9, 1, more, ms, &remaining) == T_OK);
+    assert(ticket_book(account++, D, 101, 1, 7, 1, 6, 1, more, ms, &remaining) == T_OK);
+    assert(ms[3].row == 13 && ms[3].seat == 'A' && ms[4].seat != 'A' && ms[4].seat != 'D');
+
+    /* All or nothing. */
+    uint32_t left = remaining;
+    assert(left == STOCK - 3 - 2 - 18 - 6);
+    while (left >= 9) {
+        assert(ticket_book(account++, D, 101, 1, 7, 1, 9, 0, more, ms, &remaining) == T_OK);
+        left = remaining;
+    }
+    unsigned next = shared->next_id, events = shared->event_count;
+    assert(ticket_book(account, D, 101, 1, 7, 1, left + 1, 0, more, ms, &remaining) == T_SOLD_OUT);
+    assert(remaining == left && shared->next_id == next && shared->event_count == events &&
+           more[0] == 0);
+    const char *why = "";
+    assert(ticket_check(&why) == 0);
+
+    /* Cancel all three of account 1's seats before it can book 101 again. */
+    for (unsigned k = 0; k < 3; k++) {
+        assert(book(1, 101, 1, 7) == T_ALREADY_BOOKED);
+        assert(ticket_cancel(1, ids[k], &remaining) == T_OK);
+    }
+    assert(ticket_book(1, D, 101, 1, 7, 1, 3, 0, ids, seats, &remaining) == T_OK);
+
+    /* A full journal ring cannot take a 3-seat BOOK: BUSY, nothing changes. */
+    shared->event_done = shared->event_count - EVENT_RING + 2;
+    assert(ticket_book(account + 1, D, 103, 1, 7, 1, 3, 0, more, ms, &remaining) == T_BUSY);
+    assert(ticket_query(D, 103, 1, 7, 1, &remaining) == T_OK && remaining == STOCK);
+    shared->event_done = shared->event_count;
+    assert(ticket_check(&why) == 0);
+    puts("multi-seat booking and seat preference PASS");
+}
+
+/* Children book 1-4 seats at once on one train: every seat goes, none twice. */
+static void test_concurrent_multi_seat(void)
+{
+    fresh();
+    int gate[2];
+    assert(pipe(gate) == 0);
+    pid_t children[WORKER_COUNT];
+    for (unsigned c = 0; c < WORKER_COUNT; c++) {
+        children[c] = fork();
+        assert(children[c] >= 0);
+        if (children[c] == 0) {
+            close(gate[1]);
+            char ch;
+            assert(read(gate[0], &ch, 1) == 0);
+            uint32_t ids[4];
+            TicketSeat seats[4];
+            uint32_t left;
+            for (unsigned j = 0; j < 8; j++) {
+                unsigned account = 100 + c * 8 + j, qty = 1 + (c + j) % 4;
+                TicketStatus st;
+                do
+                    st = ticket_book(account, D, 105, 1, 7, 1, qty, (c + j) % 3, ids, seats, &left);
+                while (st == T_BUSY);
+                assert(st == T_OK || st == T_SOLD_OUT);   /* a few hundred events: the ring never fills */
+            }
+            _exit(0);
+        }
+    }
+    close(gate[0]);
+    close(gate[1]);
+    for (unsigned c = 0; c < WORKER_COUNT; c++) {
+        int status;
+        assert(waitpid(children[c], &status, 0) == children[c] && WIFEXITED(status) &&
+               WEXITSTATUS(status) == 0);
+    }
+    const char *why = "";
+    assert(ticket_check(&why) == 0);
+    assert(ticket_active_orders() <= STOCK);
+    assert(ticket_query(D, 105, 1, 7, 1, &remaining) == T_OK &&
+           remaining == STOCK - ticket_active_orders());
+    /* 128 requests for 1-4 seats want far more than 50, so some failed, and
+     * one only fails when fewer seats are left than it asks for. */
+    assert(remaining < 4);
+    puts("concurrent multi-seat booking PASS");
+}
+
+/* The lock owner dies part way through a 3-seat BOOK: none of it is kept. */
+static void test_multi_seat_owner_death(void)
+{
+    int steps[] = {1, 5, 7, 9, 8};
+    for (unsigned n = 0; n < sizeof steps / sizeof steps[0]; n++) {
+        fresh();
+        pid_t p = fork();
+        assert(p >= 0);
+        if (p == 0) {
+            uint32_t ids[3];
+            TicketSeat seats[3];
+            ticket_fault_step = steps[n];
+            ticket_book(1, D, 101, 1, 7, 1, 3, 0, ids, seats, &remaining);
+            _exit(0);
+        }
+        int status;
+        assert(waitpid(p, &status, 0) == p && WIFEXITED(status) && WEXITSTATUS(status) == 77);
+        int kept = steps[n] == 8;
+        assert(ticket_query(D, 101, 1, 7, 1, &remaining) == T_OK);
+        assert(remaining == STOCK - 3u * kept && shared->next_id == 3u * kept &&
+               shared->event_count == 3u * kept && shared->count == 3u * kept);
+        consistent();
+        assert(book(1, 101, 1, 7) == (kept ? T_ALREADY_BOOKED : T_OK));
+    }
+    puts("lock owner death during a multi-seat BOOK PASS");
+}
+
 int main(void)
 {
     test_full_route_and_seat_order();
@@ -307,6 +441,9 @@ int main(void)
     test_history_dates_timetable_unsupported();
     test_order_slot_reuse();
     test_lock_owner_death();
+    test_multi_seat();
+    test_concurrent_multi_seat();
+    test_multi_seat_owner_death();
     test_concurrent_booking_and_journal();
     return 0;
 }

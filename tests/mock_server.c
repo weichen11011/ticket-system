@@ -122,7 +122,8 @@ static ctp_status_t check_trip(uint32_t date, uint32_t train_id, uint8_t from, u
         return CTP_ST_NOT_FOUND;
     if (!ctp_route_matches_train(train_id, from, to))
         return CTP_ST_INVALID_ROUTE;
-    if (cls == CTP_CLASS_BUSINESS || qty > 1)
+    (void)qty;
+    if (cls == CTP_CLASS_BUSINESS)
         return CTP_ST_NOT_SUPPORTED;
     return CTP_ST_OK;
 }
@@ -285,23 +286,33 @@ static void handle_v2(conn_t *c, const ctp_packet_t *p)
         }
         if (st != CTP_ST_OK)
             break;
+        /* 與 Server 相同：全有或全無；先挑符合偏好的座位（靠窗 A/D、靠走道 B/C），再依序配位 */
         uint8_t legs = ctp_leg_mask(r.from, r.to);
-        int seat = -1;
-        for (int s = 0; s < SEATS && seat < 0; s++)
-            if (!(g_seat_mask[ti][s] & legs))
-                seat = s;
-        if (seat < 0) {
+        int picked[9], got = 0;
+        for (int pass = 0; pass < 2 && got < r.qty; pass++)
+            for (int s = 0; s < SEATS && got < r.qty; s++) {
+                int letter = s % 4;
+                int match = r.seat_pref == CTP_SEAT_PREF_WINDOW ? letter == 0 || letter == 3
+                          : r.seat_pref == CTP_SEAT_PREF_AISLE  ? letter == 1 || letter == 2
+                          : 1;
+                if (!(g_seat_mask[ti][s] & legs) && match == (pass == 0))
+                    picked[got++] = s;
+            }
+        if (got < r.qty) {
             st = CTP_ST_SOLD_OUT;
-            ctp_put_u32(pl, 0);
+            ctp_put_u32(pl, free_seats(ti, legs));
             n = 4;
-        } else if (g_order_count == MAX_ORDERS) {
+        } else if (g_order_count + r.qty > MAX_ORDERS) {
             st = CTP_ST_INTERNAL;
         } else {
-            g_seat_mask[ti][seat] |= legs;
-            g_orders[g_order_count] = (mock_order_t){ uid, r.date, r.train_id, r.from, r.to,
-                                                      CTP_ORDER_ACTIVE, (uint8_t)seat };
-            ctp_booked_seat_t b = { ++g_order_count, seat_of((uint8_t)seat) };
-            n = ctp_encode_book_res(pl, sizeof(pl), free_seats(ti, legs), &b, 1);
+            ctp_booked_seat_t b[9];
+            for (int k = 0; k < got; k++) {
+                g_seat_mask[ti][picked[k]] |= legs;
+                g_orders[g_order_count] = (mock_order_t){ uid, r.date, r.train_id, r.from, r.to,
+                                                          CTP_ORDER_ACTIVE, (uint8_t)picked[k] };
+                b[k] = (ctp_booked_seat_t){ ++g_order_count, seat_of((uint8_t)picked[k]) };
+            }
+            n = ctp_encode_book_res(pl, sizeof(pl), free_seats(ti, legs), b, (size_t)got);
         }
         log_info(rid, "BOOK %s train=%u %u->%u -> %s", c->sess.username, r.train_id,
                  r.from, r.to, ctp_status_name(st));

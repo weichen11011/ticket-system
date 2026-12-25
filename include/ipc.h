@@ -23,10 +23,13 @@ typedef struct {
     uint32_t account;
     uint8_t seat_index, legs;
 } Order;
+/* part / parts: seat k of n in one multi-seat BOOK (journaled as "k/n"),
+ * 0 / 0 for a single-seat BOOK and for CANCEL. */
 typedef struct {
     unsigned id, account;
     int cancel;
     TicketOrder ticket;
+    uint8_t part, parts;
 } Event;
 /*
  * Undo record of the BOOK / CANCEL in progress. ticket.c fills it before it
@@ -37,7 +40,7 @@ typedef struct {
  */
 /* Accounts are 1 .. TICKET_ACCOUNT_MAX (security.h: SEC_MAX_ACCOUNTS). */
 #define TICKET_ACCOUNT_MAX 4096u
-#define TX_SLOTS 9u
+#define TX_SLOTS TICKET_QTY_MAX
 typedef struct {
     unsigned active;
     unsigned count, next_id, cursor, event_count;
@@ -96,6 +99,7 @@ extern int ticket_fault_step;
  */
 typedef struct {
     unsigned lines, applied, skipped, active;
+    unsigned dropped;      /* lines of multi-seat BOOKs never written in full (dropped) */
     unsigned long trimmed; /* bytes of a half-written last line that were cut off */
     char error[256];
 } JournalStats;

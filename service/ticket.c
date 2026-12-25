@@ -58,10 +58,15 @@ static uint32_t available(unsigned tr, uint8_t legs)
         n += (shared->seats[tr][i] & legs) == 0;
     return n;
 }
-static Event record(const Order *o, int cancel)
+/* part / parts: seat k of a multi-seat BOOK (1-based), 0 / 0 otherwise. */
+static Event record(const Order *o, int cancel, unsigned part, unsigned parts)
 {
-    Event e = {
-        .id = o->ticket.order_id, .account = o->account, .cancel = cancel, .ticket = o->ticket};
+    Event e = {.id = o->ticket.order_id,
+               .account = o->account,
+               .cancel = cancel,
+               .ticket = o->ticket,
+               .part = (uint8_t)part,
+               .parts = (uint8_t)parts};
     shared->events[shared->event_count++ % EVENT_RING] = e;
     return e;
 }
@@ -209,72 +214,115 @@ TicketStatus ticket_query(uint32_t d, uint32_t tr, uint32_t f, uint32_t t, uint3
     tx_unlock();
     return T_OK;
 }
+/* Window seats are A and D, aisle seats B and C. Row 13 has only 13A (window)
+ * and 13B (aisle). pref: 0 none, 1 window, 2 aisle. */
+static int seat_wanted(unsigned i, uint32_t pref)
+{
+    unsigned letter = i % 4;
+    if (pref == 1)
+        return letter == 0 || letter == 3;
+    if (pref == 2)
+        return letter == 1 || letter == 2;
+    return 1;
+}
+
+/* Up to qty free seats for these legs: seats matching pref first, then any
+ * other, each in seat order. Returns how many were found. */
+static unsigned pick_seats(unsigned idx, uint8_t legs, uint32_t pref, unsigned qty, unsigned *out)
+{
+    unsigned n = 0;
+    for (unsigned pass = 0; pass < 2 && n < qty; pass++)
+        for (unsigned i = 0; i < STOCK && n < qty; i++) {
+            if (shared->seats[idx][i] & legs)
+                continue;
+            if (seat_wanted(i, pref) != (pass == 0))
+                continue;
+            out[n++] = i;
+        }
+    return n;
+}
+
 TicketStatus ticket_book(uint32_t a, uint32_t d, uint32_t tr, uint32_t f, uint32_t t, uint32_t cl,
                          uint32_t qty, uint32_t pref, uint32_t *id, TicketSeat *seat, uint32_t *r)
 {
     if (!shared || !a || !id || !seat || !r)
         return T_INTERNAL;
-    if (qty < 1 || qty > 9 || pref > 2)
+    if (qty < 1 || qty > TICKET_QTY_MAX || pref > 2)
         return T_BAD_REQUEST;
     if (a > TICKET_ACCOUNT_MAX)
         return T_INTERNAL;
     TicketStatus s = validate(d, tr, f, t, cl);
     if (s != T_OK)
         return s;
-    if (qty > 1)
-        return T_NOT_SUPPORTED;
+    for (unsigned k = 0; k < qty; k++) {
+        id[k] = 0;
+        seat[k] = (TicketSeat){0};
+    }
     if (tx_lock())
         return lock_status();
 
     unsigned idx = tr - 101;
     uint8_t legs = mask(f, t);
-    *id = 0;
-    *seat = (TicketSeat){0};
+    unsigned picked[TICKET_QTY_MAX];
     Event e = {0};
-    if (shared->booked[a][idx])
+    if (shared->booked[a][idx]) {
         s = T_ALREADY_BOOKED;
-    if (s == T_OK) {
-        unsigned i = 0;
-        while (i < STOCK && (shared->seats[idx][i] & legs))
-            i++;
-        Order *o;
-        if (i == STOCK) {
-            s = T_SOLD_OUT;
-        } else if (events_full()) {
-            s = T_BUSY;
-        } else {
-            tx_begin();
-            FAULT(1);
-            if (!(o = new_slot())) {
+    } else if (pick_seats(idx, legs, pref, qty, picked) < qty) {
+        s = T_SOLD_OUT; /* all or nothing */
+    } else if (shared->event_count - shared->event_done > EVENT_RING - qty) {
+        s = T_BUSY;
+    } else {
+        tx_begin();
+        FAULT(1);
+        for (unsigned k = 0; k < qty && s == T_OK; k++) {
+            unsigned i = picked[k];
+            Order *o = new_slot();
+            if (!o) {
                 s = T_INTERNAL;
-            } else {
-                FAULT(2);
-                tx_save(o);
-                FAULT(3);
-                if (++shared->next_id == 0) /* after 2^32 orders; 0 is never an ID */
-                    shared->next_id = 1;
-                *id = shared->next_id;
-                FAULT(4);
-                *seat = (TicketSeat){1, i / 4 + 1, (char)('A' + i % 4), 1};
-                *o = (Order){.ticket = {*id, d, tr, f, t, ORDER_ACTIVE, *seat},
-                             .account = a,
-                             .seat_index = i,
-                             .legs = legs};
-                FAULT(5);
-                shared->seats[idx][i] |= legs;
-                shared->booked[a][idx]++;
-                FAULT(6);
-                e = record(o, 0);
-                FAULT(7);
+                break;
             }
-            tx_end();
-            FAULT(8);
+            if (!k)
+                FAULT(2);
+            tx_save(o);
+            if (!k)
+                FAULT(3);
+            if (++shared->next_id == 0) /* after 2^32 orders; 0 is never an ID */
+                shared->next_id = 1;
+            id[k] = shared->next_id;
+            if (!k)
+                FAULT(4);
+            seat[k] = (TicketSeat){1, i / 4 + 1, (char)('A' + i % 4), 1};
+            *o = (Order){.ticket = {id[k], d, tr, f, t, ORDER_ACTIVE, seat[k]},
+                         .account = a,
+                         .seat_index = i,
+                         .legs = legs};
+            if (!k)
+                FAULT(5);
+            shared->seats[idx][i] |= legs;
+            shared->booked[a][idx]++;
+            if (!k)
+                FAULT(6);
+            e = record(o, 0, qty > 1 ? k + 1 : 0, qty > 1 ? qty : 0);
+            if (!k)
+                FAULT(7);
+            if (k == 1)
+                FAULT(9); /* a multi-seat BOOK with one seat done */
         }
+        if (s != T_OK)
+            ticket_recover(); /* undo the seats taken so far: all or nothing */
+        else
+            tx_end();
+        FAULT(8);
     }
     *r = available(idx, legs);
     tx_unlock();
     if (s == T_OK)
-        publish(e);
+        publish(e); /* one notice per BOOK: the writer drains every recorded event */
+    else
+        for (unsigned k = 0; k < qty; k++) {
+            id[k] = 0;
+            seat[k] = (TicketSeat){0};
+        }
     return s;
 }
 TicketStatus ticket_cancel(uint32_t a, uint32_t id, uint32_t *r)
@@ -301,7 +349,7 @@ TicketStatus ticket_cancel(uint32_t a, uint32_t id, uint32_t *r)
             FAULT(13);
             o->ticket.state = ORDER_CANCELLED;
             FAULT(14);
-            e = record(o, 1);
+            e = record(o, 1, 0, 0);
             FAULT(15);
             tx_end();
             FAULT(16);
@@ -415,7 +463,8 @@ int ticket_replay(const Event *e, uint32_t *max_id, const char **why)
             *why = "BOOK overlaps an active order on the same seat";
             return -1;
         }
-        if (shared->booked[e->account][idx]) {
+        /* Seat k of a multi-seat BOOK follows the k - 1 before it. */
+        if (shared->booked[e->account][idx] != (e->parts > 1 ? e->part - 1u : 0u)) {
             *why = "account already has an active order on this train";
             return -1;
         }

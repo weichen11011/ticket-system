@@ -125,6 +125,10 @@ int b_master(int listener, const BConfig *cfg)
     else
         log_info(0, "order log %s replayed: lines=%u applied=%u skipped=%u active=%u", cfg->orders,
                  js.lines, js.applied, js.skipped, js.active);
+    if (js.dropped)
+        log_warn(0,
+                 "order log: dropped %u lines of multi-seat BOOKs that were never written in full",
+                 js.dropped);
     if (js.trimmed)
         log_warn(0, "order log: cut %lu bytes of a half-written last line", js.trimmed);
     /* C writer inherits blocked signals; orderly stop uses MQ sentinel, forced fallback uses SIGKILL. */

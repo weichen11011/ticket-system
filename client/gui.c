@@ -42,6 +42,7 @@ typedef struct {
     uint32_t   order_id;                 /* J_CANCEL */
     uint32_t   train, date;              /* J_BOOK */
     uint8_t    from, to;                 /* J_LOGIN, J_TRAINS, J_BOOK */
+    uint8_t    qty, pref;                /* J_BOOK: seats (1-9), CTP_SEAT_PREF_* */
     char       host[64];
     uint16_t   port;
     char       user[CTP_MAX_USERNAME + 1];
@@ -321,8 +322,8 @@ static const ctp_train_entry_t *cached_train(uint32_t id)
 static void net_book(const job_t *j)
 {
     ctp_book_req_t req = { .date = j->date, .train_id = j->train, .from = j->from, .to = j->to,
-                           .cls = CTP_CLASS_ANY, .seat_pref = CTP_SEAT_PREF_NONE, .qty = 1 };
-    uint8_t body[CTP_BOOK_REQ_SIZE], out[64];
+                           .cls = CTP_CLASS_ANY, .seat_pref = j->pref, .qty = j->qty };
+    uint8_t body[CTP_BOOK_REQ_SIZE], out[CTP_BOOK_RES_HEAD + 9 * CTP_BOOKED_SEAT_SIZE];
     const char *f = ctp_station_name(j->from), *t = ctp_station_name(j->to);
     size_t n = 0;
     uint16_t st;
@@ -333,27 +334,45 @@ static void net_book(const job_t *j)
         return;
     rail_date(j->date, d);
     if (st == CTP_ST_OK) {
-        ctp_booked_seat_t seat;
+        ctp_booked_seat_t seat[9];
         uint32_t left;
         size_t cnt = 0;
-        if (ctp_decode_book_res(out, n, &left, &seat, 1, &cnt) == 0 && cnt == 1) {
+        if (ctp_decode_book_res(out, n, &left, seat, 9, &cnt) == 0 && cnt == j->qty) {
             const ctp_train_entry_t *e = j->from == n_from && j->to == n_to ? cached_train(j->train) : NULL;
-            char s[8], dep[16] = "", arr[16] = "";
+            char dep[16] = "", arr[16] = "", seats[64] = "", s[8];
             if (e) {
                 rail_time(e->depart, dep);
                 rail_time(e->arrive, arr);
             }
-            post_log("Booked! Order #%u: train %u, %s -> %s, car %u seat %s", seat.order_id,
-                     j->train, f, t, seat.seat.car, rail_seat(&seat.seat, s));
-            post_ticket(seat.order_id, "Train %u  ·  %s\n%s %s  →  %s %s\nCar %u  ·  Seat %s  ·  Order #%u",
-                        j->train, d, f, dep, t, arr, seat.seat.car, s, seat.order_id);
+            for (size_t i = 0; i < cnt; i++) {
+                if (i)
+                    g_strlcat(seats, ", ", sizeof(seats));
+                g_strlcat(seats, rail_seat(&seat[i].seat, s), sizeof(seats));
+            }
+            if (cnt == 1) {
+                post_log("Booked! Order #%u: train %u, %s -> %s, car %u seat %s", seat[0].order_id,
+                         j->train, f, t, seat[0].seat.car, seats);
+                post_ticket(seat[0].order_id, "Train %u  ·  %s\n%s %s  →  %s %s\nCar %u  ·  Seat %s  ·  Order #%u",
+                            j->train, d, f, dep, t, arr, seat[0].seat.car, seats, seat[0].order_id);
+            } else {
+                post_log("Booked %zu seats! Orders #%u-#%u: train %u, %s -> %s, car %u seats %s", cnt,
+                         seat[0].order_id, seat[cnt - 1].order_id, j->train, f, t, seat[0].seat.car,
+                         seats);
+                post_ticket(seat[0].order_id, "Train %u  ·  %s\n%s %s  →  %s %s\nCar %u  ·  Seats %s  ·  Orders #%u-#%u",
+                            j->train, d, f, dep, t, arr, seat[0].seat.car, seats, seat[0].order_id,
+                            seat[cnt - 1].order_id);
+            }
         } else {
             post_log("Booked, but the reply was malformed; see My orders");
         }
     } else if (st == CTP_ST_SOLD_OUT) {
-        post_log("Sold out: no seat is free all the way from %s to %s on train %u", f, t, j->train);
+        if (j->qty == 1)
+            post_log("Sold out: no seat is free all the way from %s to %s on train %u", f, t, j->train);
+        else
+            post_log("Sold out: fewer than %u seats are free from %s to %s on train %u; nothing was booked",
+                     j->qty, f, t, j->train);
     } else if (st == CTP_ST_ALREADY_BOOKED) {
-        post_log("You already have an active order on train %u for %s (one per train per day)",
+        post_log("You already have an active order on train %u for %s (cancel it to book again)",
                  j->train, d);
     } else if (st == CTP_ST_NOT_FOUND) {
         /* The server may sell another date now: the reload below shows it.
@@ -478,6 +497,7 @@ enum { COL_TRAIN, COL_DEPART, COL_ARRIVE, COL_SEATS, COL_LEFT, N_COLS };
 static struct {
     GtkWidget    *window, *host, *port, *user, *pass, *login_btn, *logout_btn, *status;
     GtkWidget    *from, *to, *swap_btn, *date_lbl, *trains, *book_btn, *refresh_btn, *live;
+    GtkWidget    *qty, *pref;            /* seats per BOOK, seat preference */
     GtkWidget    *ticket, *orders, *log;
     GtkListStore *store;
     int           alive, logged_in, busy, pending, filling;
@@ -789,6 +809,8 @@ static void on_book(GtkWidget *w, gpointer unused)
     j->date = ui.date;
     j->from = ui.list_from;   /* the route the user is looking at */
     j->to = ui.list_to;
+    j->qty = (uint8_t)gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(ui.qty));
+    j->pref = (uint8_t)gtk_combo_box_get_active(GTK_COMBO_BOX(ui.pref));   /* index = CTP_SEAT_PREF_* */
     send_job(j);
 }
 
@@ -949,7 +971,18 @@ static void build_ui(const char *host, const char *port, const char *user, const
     ui.refresh_btn = gtk_button_new_with_label("Refresh");
     ui.live = gtk_check_button_new_with_label("Live update");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui.live), TRUE);
+    ui.qty = gtk_spin_button_new_with_range(1, 9, 1);
+    gtk_widget_set_tooltip_text(ui.qty, "Seats to book at once: all of them or none");
+    ui.pref = gtk_combo_box_text_new();
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.pref), "Any seat");   /* CTP_SEAT_PREF_NONE */
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.pref), "Window");     /* CTP_SEAT_PREF_WINDOW */
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.pref), "Aisle");      /* CTP_SEAT_PREF_AISLE */
+    gtk_combo_box_set_active(GTK_COMBO_BOX(ui.pref), 0);
+    gtk_widget_set_tooltip_text(ui.pref, "Window seats are A and D, aisle seats B and C");
     gtk_box_pack_start(GTK_BOX(row), ui.book_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), gtk_label_new("Seats"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), ui.qty, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), ui.pref, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(row), ui.refresh_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(row), ui.live, FALSE, FALSE, 8);
     gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);

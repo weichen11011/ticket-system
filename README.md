@@ -177,7 +177,7 @@ even-numbered trains run north.
 | `login <user> <password>`, `login <number>` | Log in; `login 1` means `user0001` / `pass0001`. After logging in it sends `TRAINS date=0` to learn the travel date |
 | `trains <from> <to>` | List every train on the route with departure, arrival and seats left; next-day arrivals show as `01:00+1` |
 | `query <train> <from> <to>` | Seats left on one train for one route |
-| `book <train> <from> <to>` | Book one seat, e.g. `book 101 Taipei Taichung`; prints the car and seat |
+| `book <train> <from> <to> [1-9] [window\|aisle]` | Book seats, all or none, e.g. `book 101 Taipei Taichung 2 window`; prints each order, car and seat |
 | `order` | List your orders on every date (route, seat, state) |
 | `cancel <order ID>` | Cancel an order |
 | `logout`, `hb`, `reconnect` | Log out, send a heartbeat now, reconnect by hand |
@@ -345,7 +345,7 @@ Hsinchu–Chiayi cannot.
 | --- | --- |
 | TRAINS | Trains, times and seats left on a route for a given date and direction |
 | QUERY | Bookable seats for a given date, train and route |
-| BOOK | Checks the date, train, route, the account's orders and the seat stock, then assigns a seat |
+| BOOK | Checks the date, train, route, the account's orders and the seat stock, then assigns 1–9 seats (preferred ones first), all or none |
 | CANCEL | Checks the order's owner and state, then frees its legs |
 | ORDER | The account's order history, including cancelled orders, newest 204 at most |
 
@@ -361,7 +361,8 @@ Ticket transactions guard the shared state with the ticket lock and keep these r
 - Cancelling an order frees only that order's legs and does not affect other passengers.
 - A date or train that does not exist returns `NOT_FOUND`.
 - An invalid route or wrong direction returns `INVALID_ROUTE`.
-- Business class and buying several tickets at once return `NOT_SUPPORTED`.
+- Business class returns `NOT_SUPPORTED`. One BOOK takes 1–9 seats, all or none, and `seat_pref` picks window
+  (A, D) or aisle (B, C) seats first.
 - A lock wait that times out returns `BUSY`.
 
 ### Order table and journal capacity
@@ -411,6 +412,8 @@ Each record contains:
 - Train
 - Departure and arrival stations
 - Car, row and seat
+- For a BOOK of several seats, `k/n` (seat k of n). Replay applies the n lines only together, so a crash can
+  never restore half of one; the writer never splits them across two writes
 
 Even when the message queue is full, the order writer still finds the unwritten records in the journal.
 
@@ -431,6 +434,7 @@ and the next order ID. `-c` empties the file instead.
 | A broken line in the middle | Refuses to start and prints `orders.log:<line>: <reason>`; the file is not changed |
 | The same event appears twice (a writer wrote a batch again) | Applied once, by order ID and type |
 | Lines for another sale date | Seats are not restored, but their order IDs count, so new IDs never repeat |
+| A multi-seat BOOK with some of its `k/n` lines missing | Dropped; at the end of the file it is also cut off |
 | A BOOK that overlaps an active order or gives an account a second active order on one train, a CANCEL without its BOOK, or one that does not match it | Refuses to start |
 
 After replay the master rebuilds the seat map from the active orders and refuses to start if two active
@@ -483,7 +487,8 @@ CANCEL and checks seats, orders and order IDs each time.
   not overwritten, and ORDER lists newest first.
 - When the journal is full, BOOK and CANCEL return `BUSY` and change no state.
 - A date that is not on sale returns `NOT_FOUND`.
-- Business class and buying several tickets at once return `NOT_SUPPORTED`.
+- Business class returns `NOT_SUPPORTED`. One BOOK takes 1–9 seats, all or none, and `seat_pref` picks window
+  (A, D) or aisle (B, C) seats first.
 - Train 101 departs at 06:00 and arrives at 09:00.
 - Train 133 reaches its last station at minute 1500 (01:00 the next day).
 - Several processes booking segments at once never oversell any leg.
