@@ -219,6 +219,86 @@ static void test_concurrent_booking_and_journal(void)
     puts("concurrent segment booking PASS");
 }
 
+/*
+ * A child takes the lock and dies at a given step of BOOK or CANCEL. The next
+ * locker gets EOWNERDEAD: a transaction cut short is rolled back, one that
+ * finished (the last step comes after the commit) is kept, the seat map
+ * matches the orders, and booking carries on with the next order ID.
+ */
+static int die_in(int step, int cancel, uint32_t order)
+{
+    pid_t p = fork();
+    assert(p >= 0);
+    if (p == 0) {
+        ticket_fault_step = step;
+        TicketStatus s = cancel ? ticket_cancel(1, order, &remaining) : book(2, 101, 1, 7);
+        _exit(s == T_OK ? 0 : 1);
+    }
+    int status;
+    assert(waitpid(p, &status, 0) == p && WIFEXITED(status));
+    return WEXITSTATUS(status);
+}
+
+static void consistent(void)
+{
+    const char *why = "";
+    assert(tx_lock() == 0);
+    assert(ticket_check(&why) == 0);
+    assert(!shared->undo.active);
+    tx_unlock();
+}
+
+static void test_lock_owner_death(void)
+{
+    for (int step = 1; step <= 8; step++) {
+        fresh();
+        assert(book(1, 101, 1, 7) == T_OK);
+        uint32_t first = id;
+        assert(die_in(step, 0, 0) == 77);
+        int kept = step == 8;
+        assert(ticket_query(D, 101, 1, 7, 1, &remaining) == T_OK);   /* recovers here */
+        assert(remaining == STOCK - 1 - kept);
+        assert(shared->recoveries == 1);
+        assert(shared->next_id == first + kept && shared->event_count == 1u + kept);
+        assert(shared->count == 1u + kept);
+        consistent();
+        TicketOrder list[4];
+        uint32_t n;
+        assert(ticket_order(2, 0, list, 4, &n) == T_OK && n == (uint32_t)kept);
+        assert(book(3, 101, 1, 7) == T_OK && id == first + kept + 1);
+        assert(book(2, 101, 1, 7) == (kept ? T_ALREADY_BOOKED : T_OK));
+        consistent();
+    }
+    for (int step = 11; step <= 16; step++) {
+        fresh();
+        assert(book(1, 101, 1, 7) == T_OK);
+        uint32_t order = id;
+        assert(die_in(step, 1, order) == 77);
+        int kept = step == 16;
+        assert(ticket_query(D, 101, 1, 7, 1, &remaining) == T_OK);
+        assert(remaining == STOCK - 1 + kept && shared->recoveries == 1);
+        assert(shared->event_count == 1u + kept);
+        consistent();
+        assert(ticket_cancel(1, order, &remaining) == (kept ? T_NOT_OWNER : T_OK));
+        assert(remaining == (kept ? 0 : STOCK));
+        consistent();
+    }
+    /* A dead owner outside any transaction (the writer, admin): nothing to undo. */
+    fresh();
+    assert(book(1, 101, 1, 7) == T_OK);
+    pid_t p = fork();
+    assert(p >= 0);
+    if (p == 0) {
+        assert(tx_lock() == 0);
+        _exit(0);
+    }
+    assert(waitpid(p, NULL, 0) == p);
+    assert(ticket_query(D, 101, 1, 7, 1, &remaining) == T_OK && remaining == STOCK - 1);
+    assert(shared->recoveries == 1);
+    consistent();
+    puts("lock owner death at every step PASS");
+}
+
 int main(void)
 {
     test_full_route_and_seat_order();
@@ -226,6 +306,7 @@ int main(void)
     test_overlap_cancellation_direction_duplicate();
     test_history_dates_timetable_unsupported();
     test_order_slot_reuse();
+    test_lock_owner_death();
     test_concurrent_booking_and_journal();
     return 0;
 }

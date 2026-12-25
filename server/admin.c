@@ -78,11 +78,10 @@ void b_admin_server(int fd, const pid_t *workers, int count, uint32_t sale_date)
     uint8_t seats[TICKET_TRAIN_COUNT][TICKET_SEAT_COUNT];
     unsigned rows = 0, active = 0;
     Order orders[ADMIN_ORDER_LIMIT];
-    int available = sem_trywait(&shared->lock) == 0;
+    int available = tx_trylock() == 0;
     if (available) {
         memcpy(seats, shared->seats, sizeof seats);
-        for (unsigned i = 0; i < shared->count; i++)
-            active += shared->orders[i].ticket.state == ORDER_ACTIVE;
+        active = ticket_active_orders();
         /* Slots are reused after cancellation, so slot order is not age order. */
         rows = orders_newest(orders, ADMIN_ORDER_LIMIT, 0, 0);
         tx_unlock();

@@ -71,7 +71,15 @@ int ipc_init_date(uint32_t date)
         shm_unlink(sn);
         return -1;
     }
-    if (sem_init(&shared->lock, 1, 1) < 0) {
+    /* Process-shared and robust: see transaction.c. */
+    pthread_mutexattr_t attr;
+    int have_attr = pthread_mutexattr_init(&attr) == 0;
+    int ok = have_attr && pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED) == 0 &&
+             pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST) == 0 &&
+             pthread_mutex_init(&shared->lock, &attr) == 0;
+    if (have_attr)
+        pthread_mutexattr_destroy(&attr);
+    if (!ok) {
         munmap(shared, sizeof *shared);
         shared = NULL;
         shm_unlink(sn);
@@ -94,7 +102,7 @@ void ipc_cleanup(void)
         queue = (mqd_t)-1;
     }
     if (shared) {
-        sem_destroy(&shared->lock);
+        pthread_mutex_destroy(&shared->lock);
         munmap(shared, sizeof *shared);
         shared = NULL;
         shm_unlink(sn);
