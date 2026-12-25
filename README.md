@@ -257,6 +257,8 @@ The CLI and the GUI follow the same rules:
 | `-d` | 20261224 | Sale date |
 | `-o` | `orders.log` | Order log; replayed at startup, so orders survive a restart |
 | `-c` | off | Clear the order log and start with no orders (tests and demos) |
+| `-a` | built-in | Account file: one `name password` per line; the password may be a salted hash from `build/hashpw` |
+| `-L` | 30000 | After 5 failed logins in a row, lock that account for this many ms; `0` turns the limit off |
 | `-m` | off | Admin snapshot directory (must not exist yet), read with `tools/ticket-admin.py` |
 
 - **Spreading connections**: the listen socket is registered with `EPOLLEXCLUSIVE`, and each wake-up accepts
@@ -526,6 +528,29 @@ real server:
 ./build/mock_server -p 9000 -v                # in another terminal
 python3 tests/test_protocol.py --port 9000    # the real server's port works too
 ```
+
+### Login protection
+
+- **Failed logins**: five in a row lock the account for `-L` ms (30 s by default), not forever. The counts
+  live in shared memory created before the workers fork, so trying another connection or worker does not
+  help. A successful login resets the count. While locked, LOGIN answers `AUTH_FAIL` even for the right
+  password, so the protocol is unchanged.
+- **Password hashes**: `build/hashpw < accounts.txt > accounts.hashed` replaces each password with a
+  SHA-512 crypt hash with a 16-character random salt (`$6$rounds=5000$...`), keeping the line order, because
+  account IDs are line numbers. Plain lines still load, with a warning in the log. A login with an unknown
+  name still checks one hash, so the reply time does not reveal which names exist.
+- **Cost**: the hash check runs on the worker's event loop. Measured on a GitHub Actions runner
+  (`build/hashpw -b -r N`, `tests/test_login.py`):
+
+  | Rounds | One check | 1,000 logins at once, 8 workers |
+  |---|---|---|
+  | plain password | — | 20 ms |
+  | 1,000 | 0.26 ms | — |
+  | 5,000 (default) | 1.29 ms | 593 ms |
+  | 20,000 | 5.15 ms | — |
+
+  The built-in test accounts are not hashed, so the 1,000- and 2,000-connection tests are unchanged.
+  Use `build/hashpw -r N` for a different strength.
 
 ## Git workflow
 
