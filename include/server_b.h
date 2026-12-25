@@ -18,6 +18,7 @@ typedef struct {
     uint32_t sale_date;
     uint16_t port;
     int workers;
+    int reset_orders; /* -c: start with an empty order log instead of replaying it */
     uint64_t partial_ms, idle_ms, write_ms;
 } BConfig;
 /* Worker 的單一連線槽。fd 為 -1 代表空槽。 */

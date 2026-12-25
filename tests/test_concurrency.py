@@ -64,7 +64,7 @@ class Server:
         self.port = port
         args = [path, "-p", str(port)]
         if os.path.basename(path) == "server":
-            args += ["-w", "4", "-o", os.path.join(BUILD, f"orders-test-{port}.log")]
+            args += ["-w", "4", "-c", "-o", os.path.join(BUILD, f"orders-test-{port}.log")]
         if idle_ms:
             args += ["-i", str(idle_ms)]
         if date:

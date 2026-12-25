@@ -1,6 +1,7 @@
 #include "ipc.h"
 #include <errno.h>
 #include <stddef.h>
+#include <string.h>
 int ticket_date_valid(uint32_t d)
 {
     unsigned y = d / 10000, m = d / 100 % 100, day = d % 100;
@@ -257,4 +258,136 @@ TicketStatus ticket_trains(uint32_t d, uint32_t f, uint32_t t, TicketTrain *out,
     }
     tx_unlock();
     return T_OK;
+}
+
+/* ---- Journal replay (startup only, before any fork) ---- */
+
+/* Seat index from a logged seat, or -1 if it is not a seat of car 1. */
+static int seat_index(TicketSeat s)
+{
+    if (s.car != 1 || s.row < 1 || s.seat < 'A' || s.seat > 'D')
+        return -1;
+    unsigned i = (s.row - 1u) * 4u + (unsigned)(s.seat - 'A');
+    return i < STOCK ? (int)i : -1;
+}
+
+static int same_order(const Order *o, const Event *e)
+{
+    const TicketOrder *a = &o->ticket, *b = &e->ticket;
+    return o->account == e->account && a->date == b->date && a->train_id == b->train_id &&
+           a->from == b->from && a->to == b->to && a->seat.car == b->seat.car &&
+           a->seat.row == b->seat.row && a->seat.seat == b->seat.seat;
+}
+
+int ticket_replay(const Event *e, uint32_t *max_id, const char **why)
+{
+    const TicketOrder *t = &e->ticket;
+    int i = seat_index(t->seat);
+    if (!e->id) {
+        *why = "order ID 0";
+        return -1;
+    }
+    if (!e->account) {
+        *why = "account 0";
+        return -1;
+    }
+    if (!ticket_date_valid(t->date) || t->train_id < 101 || t->train_id > 134 ||
+        !route_ok(t->from, t->to) || (t->train_id % 2 == 1) != (t->from < t->to) || i < 0) {
+        *why = "invalid date, train, route or seat";
+        return -1;
+    }
+    int this_date = t->date == shared->date;
+    unsigned idx = t->train_id - 101;
+    uint8_t legs = mask(t->from, t->to);
+
+    if (!e->cancel) {
+        /* Order IDs are handed out and journaled in order, so an ID at or below
+         * the highest seen is a line written twice. */
+        if (e->id <= *max_id) {
+            const Order *o = this_date ? find_order(e->id) : NULL;
+            if (o && !same_order(o, e)) {
+                *why = "order ID reused by a different BOOK";
+                return -1;
+            }
+            return 1;
+        }
+        *max_id = e->id;
+        if (!this_date)
+            return 1; /* another sale date: only its IDs matter, so new IDs stay unique */
+        if (shared->seats[idx][i] & legs) {
+            *why = "BOOK overlaps an active order on the same seat";
+            return -1;
+        }
+        Order *o = new_slot();
+        if (!o) {
+            *why = "order table full";
+            return -1;
+        }
+        *o = (Order){.ticket = {e->id,
+                                t->date,
+                                t->train_id,
+                                t->from,
+                                t->to,
+                                ORDER_ACTIVE,
+                                {t->seat.car, t->seat.row, t->seat.seat, 1}},
+                     .account = e->account,
+                     .seat_index = (uint8_t)i,
+                     .legs = legs};
+        shared->seats[idx][i] |= legs;
+        return 0;
+    }
+
+    if (e->id > *max_id) {
+        *why = "CANCEL of an order that was never booked";
+        return -1;
+    }
+    if (!this_date)
+        return 1;
+    Order *o = find_order(e->id);
+    if (!o)
+        return 1; /* already cancelled earlier, and its slot has since been reused */
+    if (!same_order(o, e)) {
+        *why = "CANCEL does not match its BOOK";
+        return -1;
+    }
+    if (o->ticket.state != ORDER_ACTIVE)
+        return 1; /* a CANCEL written twice */
+    shared->seats[idx][o->seat_index] &= (uint8_t)~o->legs;
+    o->ticket.state = ORDER_CANCELLED;
+    return 0;
+}
+
+int ticket_check(const char **why)
+{
+    static uint8_t seats[TICKET_TRAIN_COUNT][STOCK];
+    memset(seats, 0, sizeof seats);
+    for (unsigned n = 0; n < shared->count; n++) {
+        const Order *o = &shared->orders[n];
+        if (o->ticket.state != ORDER_ACTIVE)
+            continue;
+        if (o->ticket.date != shared->date || o->ticket.train_id < 101 ||
+            o->ticket.train_id > 134 || o->seat_index >= STOCK) {
+            *why = "active order outside the sale date or train range";
+            return -1;
+        }
+        uint8_t *s = &seats[o->ticket.train_id - 101][o->seat_index];
+        if (*s & o->legs) {
+            *why = "two active orders overlap on one seat";
+            return -1;
+        }
+        *s |= o->legs;
+    }
+    if (memcmp(seats, shared->seats, sizeof seats)) {
+        *why = "seat map does not match the active orders";
+        return -1;
+    }
+    return 0;
+}
+
+unsigned ticket_active_orders(void)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < shared->count; i++)
+        n += shared->orders[i].ticket.state == ORDER_ACTIVE;
+    return n;
 }

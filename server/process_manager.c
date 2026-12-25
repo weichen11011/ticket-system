@@ -11,11 +11,12 @@
 #include <unistd.h>
 #include <time.h>
 /* 啟動指定槽位的 Worker，並在子行程關閉 Master 專用的 signalfd。 */
-static pid_t spawn(int listener, int sfd, const BConfig *cfg, int index, int admin_fd)
+static pid_t spawn(int listener, int sfd, int journal, const BConfig *cfg, int index, int admin_fd)
 {
     pid_t p = fork();
     if (p == 0) {
         close(sfd);
+        close(journal); /* only the Master and the Writer hold the journal (and its flock) */
         _exit(b_worker(listener, cfg, index + 1, admin_fd));
     }
     if (p > 0)
@@ -83,7 +84,7 @@ static void stop_workers(pid_t *p, int n)
 int b_master(int listener, const BConfig *cfg)
 {
     pid_t workers[B_MAX_WORKERS] = {0}, writer = -1;
-    int sfd = -1, admin_fd = -1, ipc = 0, rc = 1, stop = 0;
+    int sfd = -1, admin_fd = -1, journal = -1, ipc = 0, rc = 1, stop = 0;
     sigset_t mask;
     /* 在 fork 前封鎖指定訊號，讓 Master 透過 signalfd 讀取。 */
     sigemptyset(&mask);
@@ -108,8 +109,22 @@ int b_master(int listener, const BConfig *cfg)
             goto done;
         }
     }
+    /* 重播訂單日誌，還原座位、訂單與下一個訂單編號；日誌有誤就拒絕啟動。 */
+    JournalStats js;
+    journal = journal_open(cfg->orders, cfg->reset_orders, &js);
+    if (journal < 0) {
+        log_error(0, "order log rejected: %s", js.error);
+        goto done;
+    }
+    if (cfg->reset_orders)
+        log_info(0, "order log %s cleared", cfg->orders);
+    else
+        log_info(0, "order log %s replayed: lines=%u applied=%u skipped=%u active=%u", cfg->orders,
+                 js.lines, js.applied, js.skipped, js.active);
+    if (js.trimmed)
+        log_warn(0, "order log: cut %lu bytes of a half-written last line", js.trimmed);
     /* C writer inherits blocked signals; orderly stop uses MQ sentinel, forced fallback uses SIGKILL. */
-    writer = writer_start(cfg->orders);
+    writer = writer_start(journal);
     if (writer <= 0) {
         log_error(0, "writer_start failed");
         goto done;
@@ -117,7 +132,7 @@ int b_master(int listener, const BConfig *cfg)
     log_info(0, "writer pid=%ld", (long)writer);
     /* 全部 Worker 建立後才輸出 READY，供啟動腳本判斷。 */
     for (int i = 0; i < cfg->workers; i++) {
-        workers[i] = spawn(listener, sfd, cfg, i, admin_fd);
+        workers[i] = spawn(listener, sfd, journal, cfg, i, admin_fd);
         if (workers[i] < 0)
             goto done;
     }
@@ -185,7 +200,7 @@ int b_master(int listener, const BConfig *cfg)
                 stop = 1;
                 break;
             }
-            workers[i] = spawn(listener, sfd, cfg, i, admin_fd);
+            workers[i] = spawn(listener, sfd, journal, cfg, i, admin_fd);
             if (workers[i] <= 0) {
                 rc = 1;
                 stop = 1;
@@ -209,6 +224,8 @@ done:
             rc = 1;
         }
     }
+    if (journal >= 0)
+        close(journal);
     if (admin_fd >= 0)
         b_admin_close(admin_fd, cfg->admin_dir, cfg->workers);
     if (ipc)
