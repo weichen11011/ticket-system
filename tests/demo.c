@@ -187,7 +187,10 @@ static void booking_child(unsigned index, int gate[2])
 static void test_concurrent_booking_and_journal(void)
 {
     fresh();
-    pid_t writer = writer_start("orders.log");
+    JournalStats js;
+    int journal = journal_open("orders.log", 1, &js);
+    assert(journal >= 0);
+    pid_t writer = writer_start(journal);
     assert(writer > 0);
     int gate[2];
     assert(pipe(gate) == 0);
@@ -211,6 +214,7 @@ static void test_concurrent_booking_and_journal(void)
     }
     assert(book(2 * STOCK + 1, 101, 1, 7) == T_SOLD_OUT);
     assert(writer_stop(writer) == 0);
+    close(journal);
     ipc_cleanup();
     puts("concurrent segment booking PASS");
 }

@@ -50,9 +50,38 @@ int ipc_init_date(uint32_t date);
 void ipc_cleanup(void);
 int tx_lock(void);
 void tx_unlock(void);
-pid_t writer_start(const char *path);
+/*
+ * Order journal (orders.log). journal_open() runs after ipc_init_date() and
+ * before any fork: it opens the file for appending and takes an exclusive
+ * flock, so two servers cannot share one journal. With reset the file is
+ * emptied; otherwise a half-written last line is cut off and the rest is
+ * replayed into shared memory. Returns the descriptor for writer_start(), or
+ * -1 with the reason in st->error. The lock lasts while any process holds
+ * the descriptor.
+ */
+typedef struct {
+    unsigned lines, applied, skipped, active;
+    unsigned long trimmed; /* bytes of a half-written last line that were cut off */
+    char error[256];
+} JournalStats;
+int journal_open(const char *path, int reset, JournalStats *st);
+/* Forks the order writer. It appends from event_done onwards, so a restarted
+ * writer continues where the previous one stopped. */
+pid_t writer_start(int journal_fd);
 int writer_stop(pid_t pid);
 void publish(Event e);
+/*
+ * Applies one journal line to shared memory without recording a new event.
+ * *max_id is the highest order ID seen so far (all dates). Returns 0 when the
+ * event changed the state, 1 when it is skipped (a duplicate, or another sale
+ * date), -1 when the journal is invalid, with the reason in *why.
+ */
+int ticket_replay(const Event *e, uint32_t *max_id, const char **why);
+/* Rebuilds the seat masks from the active orders and compares them with
+ * shared->seats. -1 (reason in *why) if two active orders overlap or the
+ * masks differ. The caller must hold the lock or run before any fork. */
+int ticket_check(const char **why);
+unsigned ticket_active_orders(void);
 /* Newest orders first (by order ID), at most cap. account 0 = every account,
  * date 0 = every date. The caller must hold the lock. */
 unsigned orders_newest(Order *out, unsigned cap, uint32_t account, uint32_t date);

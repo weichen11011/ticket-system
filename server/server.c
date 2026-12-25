@@ -31,7 +31,7 @@ int main(int argc, char **argv)
     long v;
     log_level_t level = LV_INFO;
     /* 先驗證連接埠、Worker 數、逾時與販售日期，再啟動服務。 */
-    while ((opt = getopt(argc, argv, "p:w:t:i:s:b:a:o:m:d:rvh")) != -1) {
+    while ((opt = getopt(argc, argv, "p:w:t:i:s:b:a:o:m:d:crvh")) != -1) {
         switch (opt) {
         case 'p':
             v = number(optarg, 1, 65535);
@@ -75,6 +75,9 @@ int main(int argc, char **argv)
         case 'm':
             cfg.admin_dir = optarg;
             break;
+        case 'c':
+            cfg.reset_orders = 1;
+            break;
         case 'r':
             break; /* Rail service is now the default. */
         case 'd':
@@ -113,7 +116,7 @@ int main(int argc, char **argv)
 usage:
     fprintf(
         stderr,
-        "usage: %s [-p port] [-w workers] [-t partial_ms] [-i idle_ms] [-s write_ms] [-b ip] [-a accounts] [-o orders.log] [-m admin_dir] [-r | -d YYYYMMDD] [-v]\n",
+        "usage: %s [-p port] [-w workers] [-t partial_ms] [-i idle_ms] [-s write_ms] [-b ip] [-a accounts] [-o orders.log] [-c] [-m admin_dir] [-r | -d YYYYMMDD] [-v]\n",
         argv[0]);
     return opt == 'h' ? 0 : 2;
 }

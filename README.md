@@ -245,7 +245,7 @@ The CLI and the GUI follow the same rules:
 
 ```bash
 ./build/server [-p port] [-w workers] [-t partial_ms] [-i idle_ms] [-s write_ms] [-b ip]
-               [-a accounts] [-o orders.log] [-m admin_dir] [-d YYYYMMDD] [-v]
+               [-a accounts] [-o orders.log] [-c] [-m admin_dir] [-d YYYYMMDD] [-v]
 ```
 
 | Option | Default | Description |
@@ -255,7 +255,8 @@ The CLI and the GUI follow the same rules:
 | `-t` / `-i` / `-s` | 3000 / 15000 / 5000 | Partial-packet, idle and stalled-write timeouts (ms) |
 | `-b` | 127.0.0.1 | Listen address; CTP is plain text, so use `0.0.0.0` for a demo across machines only on a trusted network |
 | `-d` | 20261224 | Sale date |
-| `-o` | `orders.log` | Order log |
+| `-o` | `orders.log` | Order log; replayed at startup, so orders survive a restart |
+| `-c` | off | Clear the order log and start with no orders (tests and demos) |
 | `-m` | off | Admin snapshot directory (must not exist yet), read with `tools/ticket-admin.py` |
 
 - **Spreading connections**: the listen socket is registered with `EPOLLEXCLUSIVE`, and each wake-up accepts
@@ -402,6 +403,27 @@ Each record contains:
 Even when the message queue is full, the order writer still finds the unwritten records in the journal.
 
 Shared memory holds the live ticket state while the server runs; the order writer records the order events.
+The writer appends to `orders.log` and calls `fdatasync()` after each batch of up to 256 records. Workers
+answer OK without waiting for the disk: if the server processes die, the records already in shared memory
+are written by the writer. If the whole machine loses power, the last batch can be lost.
+
+#### Replay at startup
+
+After creating shared memory and before starting any worker, the master takes an exclusive `flock` on
+`orders.log` (a second server on the same file refuses to start) and replays it, restoring seats, orders
+and the next order ID. `-c` empties the file instead.
+
+| Situation | What replay does |
+|---|---|
+| The last line is half written (no newline) | Cuts the file back to the last complete line and starts |
+| A broken line in the middle | Refuses to start and prints `orders.log:<line>: <reason>`; the file is not changed |
+| The same event appears twice (a writer wrote a batch again) | Applied once, by order ID and type |
+| Lines for another sale date | Seats are not restored, but their order IDs count, so new IDs never repeat |
+| A BOOK that overlaps an active order, a CANCEL without its BOOK, or one that does not match it | Refuses to start |
+
+After replay the master rebuilds the seat map from the active orders and refuses to start if two active
+orders overlap. Account IDs are the line numbers of the `-a` account file, so only append accounts to it:
+reordering it would hand existing orders to other accounts. `tests/test_journal.py` tests each case.
 
 ### Acceptance checks
 
