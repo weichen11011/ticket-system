@@ -35,6 +35,8 @@ typedef struct {
  * seat map from the active orders. The client never got OK for a rolled-back
  * transaction, and one that finished is kept: either way ORDER is right.
  */
+/* Accounts are 1 .. TICKET_ACCOUNT_MAX (security.h: SEC_MAX_ACCOUNTS). */
+#define TICKET_ACCOUNT_MAX 4096u
 #define TX_SLOTS 9u
 typedef struct {
     unsigned active;
@@ -59,6 +61,10 @@ typedef struct {
     unsigned count, next_id, cursor, event_count, event_done;
     Order orders[ORDER_SLOTS];
     Event events[EVENT_RING];
+    /* Active orders per account and train on the sale date (about 136 KB).
+     * Replaces scanning the order table on every BOOK; kept in step by BOOK,
+     * CANCEL and replay, and rebuilt from the orders by ticket_recover(). */
+    uint8_t booked[TICKET_ACCOUNT_MAX + 1][TICKET_TRAIN_COUNT];
 } Shared;
 extern Shared *shared;
 extern mqd_t queue;

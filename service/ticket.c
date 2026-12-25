@@ -132,13 +132,18 @@ void ticket_recover(void)
         shared->event_count = u->event_count;
         u->active = 0;
     }
-    /* The orders are the record; the seat map is derived from them. */
+    /* The orders are the record; the seat map and the index derive from them. */
     memset(shared->seats, 0, sizeof shared->seats);
+    memset(shared->booked, 0, sizeof shared->booked);
     for (unsigned i = 0; i < shared->count; i++) {
         const Order *o = &shared->orders[i];
         if (o->ticket.state == ORDER_ACTIVE && o->ticket.train_id >= 101 &&
-            o->ticket.train_id <= 134 && o->seat_index < STOCK)
-            shared->seats[o->ticket.train_id - 101][o->seat_index] |= o->legs;
+            o->ticket.train_id <= 134 && o->seat_index < STOCK &&
+            o->account <= TICKET_ACCOUNT_MAX) {
+            unsigned idx = o->ticket.train_id - 101;
+            shared->seats[idx][o->seat_index] |= o->legs;
+            shared->booked[o->account][idx]++;
+        }
     }
 }
 
@@ -211,6 +216,8 @@ TicketStatus ticket_book(uint32_t a, uint32_t d, uint32_t tr, uint32_t f, uint32
         return T_INTERNAL;
     if (qty < 1 || qty > 9 || pref > 2)
         return T_BAD_REQUEST;
+    if (a > TICKET_ACCOUNT_MAX)
+        return T_INTERNAL;
     TicketStatus s = validate(d, tr, f, t, cl);
     if (s != T_OK)
         return s;
@@ -224,14 +231,8 @@ TicketStatus ticket_book(uint32_t a, uint32_t d, uint32_t tr, uint32_t f, uint32
     *id = 0;
     *seat = (TicketSeat){0};
     Event e = {0};
-    for (unsigned i = 0; i < shared->count; i++) {
-        const Order *o = &shared->orders[i];
-        if (o->account == a && o->ticket.date == d && o->ticket.train_id == tr &&
-            o->ticket.state == ORDER_ACTIVE) {
-            s = T_ALREADY_BOOKED;
-            break;
-        }
-    }
+    if (shared->booked[a][idx])
+        s = T_ALREADY_BOOKED;
     if (s == T_OK) {
         unsigned i = 0;
         while (i < STOCK && (shared->seats[idx][i] & legs))
@@ -261,6 +262,7 @@ TicketStatus ticket_book(uint32_t a, uint32_t d, uint32_t tr, uint32_t f, uint32
                              .legs = legs};
                 FAULT(5);
                 shared->seats[idx][i] |= legs;
+                shared->booked[a][idx]++;
                 FAULT(6);
                 e = record(o, 0);
                 FAULT(7);
@@ -295,6 +297,7 @@ TicketStatus ticket_cancel(uint32_t a, uint32_t id, uint32_t *r)
             tx_save(o);
             FAULT(12);
             shared->seats[idx][o->seat_index] &= (uint8_t)~o->legs;
+            shared->booked[a][idx]--;
             FAULT(13);
             o->ticket.state = ORDER_CANCELLED;
             FAULT(14);
@@ -381,8 +384,8 @@ int ticket_replay(const Event *e, uint32_t *max_id, const char **why)
         *why = "order ID 0";
         return -1;
     }
-    if (!e->account) {
-        *why = "account 0";
+    if (!e->account || e->account > TICKET_ACCOUNT_MAX) {
+        *why = "account out of range";
         return -1;
     }
     if (!ticket_date_valid(t->date) || t->train_id < 101 || t->train_id > 134 ||
@@ -412,6 +415,10 @@ int ticket_replay(const Event *e, uint32_t *max_id, const char **why)
             *why = "BOOK overlaps an active order on the same seat";
             return -1;
         }
+        if (shared->booked[e->account][idx]) {
+            *why = "account already has an active order on this train";
+            return -1;
+        }
         Order *o = new_slot();
         if (!o) {
             *why = "order table full";
@@ -428,6 +435,7 @@ int ticket_replay(const Event *e, uint32_t *max_id, const char **why)
                      .seat_index = (uint8_t)i,
                      .legs = legs};
         shared->seats[idx][i] |= legs;
+        shared->booked[e->account][idx]++;
         return 0;
     }
 
@@ -447,6 +455,7 @@ int ticket_replay(const Event *e, uint32_t *max_id, const char **why)
     if (o->ticket.state != ORDER_ACTIVE)
         return 1; /* a CANCEL written twice */
     shared->seats[idx][o->seat_index] &= (uint8_t)~o->legs;
+    shared->booked[e->account][idx]--;
     o->ticket.state = ORDER_CANCELLED;
     return 0;
 }
@@ -454,13 +463,16 @@ int ticket_replay(const Event *e, uint32_t *max_id, const char **why)
 int ticket_check(const char **why)
 {
     static uint8_t seats[TICKET_TRAIN_COUNT][STOCK];
+    static uint8_t booked[TICKET_ACCOUNT_MAX + 1][TICKET_TRAIN_COUNT];
     memset(seats, 0, sizeof seats);
+    memset(booked, 0, sizeof booked);
     for (unsigned n = 0; n < shared->count; n++) {
         const Order *o = &shared->orders[n];
         if (o->ticket.state != ORDER_ACTIVE)
             continue;
         if (o->ticket.date != shared->date || o->ticket.train_id < 101 ||
-            o->ticket.train_id > 134 || o->seat_index >= STOCK) {
+            o->ticket.train_id > 134 || o->seat_index >= STOCK || !o->account ||
+            o->account > TICKET_ACCOUNT_MAX) {
             *why = "active order outside the sale date or train range";
             return -1;
         }
@@ -470,9 +482,14 @@ int ticket_check(const char **why)
             return -1;
         }
         *s |= o->legs;
+        booked[o->account][o->ticket.train_id - 101]++;
     }
     if (memcmp(seats, shared->seats, sizeof seats)) {
         *why = "seat map does not match the active orders";
+        return -1;
+    }
+    if (memcmp(booked, shared->booked, sizeof booked)) {
+        *why = "account index does not match the active orders";
         return -1;
     }
     return 0;

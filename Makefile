@@ -4,6 +4,7 @@
 #   make lib    只編譯 build/libnetutil.so
 #   make gui    編譯 GTK 版 Client build/gui（需要 libgtk-3-dev；make 偵測到 GTK 時也會自動編）
 #   make test   執行 tests/ 下的驗收測試
+#   make bench  量測 ticket_book() 在空訂單表與近滿訂單表的耗時
 #   make clean  清除編譯產物
 #
 # 產物一律放在 build/（目的檔在 build/obj/）；執行檔以 rpath=$ORIGIN 找到同目錄的 libnetutil.so，
@@ -64,7 +65,7 @@ TEST_BINS := $(BUILD)/test_protocol $(BUILD)/mock_server
 # 有 demo 原始碼才把 C 的併發測試加進 make test
 TEST_RACE := $(if $(DEMO_SRCS),test-race)
 
-.PHONY: all lib gui test test-lib test-py test-race clean
+.PHONY: all lib gui test test-lib test-py test-race bench clean
 
 all: lib $(BINS)
 ifneq ($(GUI_SRCS),)
@@ -118,6 +119,14 @@ $(BUILD)/mock_server: $(OBJ)/tests/mock_server.o $(LIBNAME)
 
 $(BUILD)/demo: $(DEMO_OBJS)
 	$(CC) -o $@ $^ $(LDLIBS)
+
+# 訂票耗時量測：service/ + tests/bench_book.c（不經 TCP）
+BENCH_OBJS := $(SERVICE_SRCS:%.c=$(OBJ)/%.o) $(OBJ)/tests/bench_book.o
+$(BUILD)/bench_book: $(BENCH_OBJS)
+	$(CC) -o $@ $^ $(LDLIBS)
+
+bench: $(BUILD)/bench_book
+	$(BUILD)/bench_book
 
 test: test-lib test-py $(TEST_RACE)
 	@for t in tests/test_*.py; do \
